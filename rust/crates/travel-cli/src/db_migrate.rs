@@ -1976,6 +1976,7 @@ const DESTINATIONS: &[DestSeed] = &[
     // Domestic self-drive (Yilan coast Toucheng–Su'ao + New Taipei north coast).
     // Weather point: Toucheng township centre (Nominatim 2026-11-18).
     DestSeed { slug: "ne_coast", display_name: "宜蘭・北海岸", ref_id: "ne_coast", timezone: "Asia/Taipei", currency: "TWD", markets: &["TW"], primary_airports: &[], language: "zh-TW", origin: "taiwan", lat: 24.8592, lon: 121.8233 },
+    DestSeed { slug: "fukuoka_2027", display_name: "Fukuoka", ref_id: "fukuoka", timezone: "Asia/Tokyo", currency: "JPY", markets: &["TW", "JP"], primary_airports: &["FUK"], language: "ja", origin: "taiwan", lat: 33.5902, lon: 130.4017 },
 ];
 
 async fn backfill_destination_config(conn: &libsql::Connection) {
