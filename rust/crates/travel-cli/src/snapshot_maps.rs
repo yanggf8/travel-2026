@@ -1626,9 +1626,41 @@ fn basemap_bbox(p: &Projection) -> (f64, f64, f64, f64) {
     )
 }
 
+/// Flatness thresholds for a basemap: one color covers this share of the canvas,
+/// or the canvas spans fewer than this many 4-bit color bins. Single home —
+/// verify-site's flatness_warning uses the same values.
+pub(crate) const FLAT_DOMINANT_SHARE: f64 = 0.90;
+pub(crate) const FLAT_MIN_COLOR_BINS: usize = 8;
+
+/// Pure flatness measure over RGBA8 pixels: (share of pixels taken by the single
+/// most common RGB color, number of distinct 4-bit RGB bins [r>>4, g>>4, b>>4]).
+/// A blank/error ArcGIS tile decodes as a valid all-white PNG; this is how
+/// fetch_basemap tells it from a real map.
+pub(crate) fn basemap_flatness(rgba: &[u8]) -> (f64, usize) {
+    let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+    let mut bins: HashSet<[u8; 3]> = HashSet::new();
+    let mut total = 0usize;
+    for px in rgba.chunks_exact(4) {
+        let c = [px[0], px[1], px[2]];
+        *counts.entry(c).or_default() += 1;
+        bins.insert([c[0] >> 4, c[1] >> 4, c[2] >> 4]);
+        total += 1;
+    }
+    let dominant = counts.values().copied().max().unwrap_or(0);
+    (dominant as f64 / total.max(1) as f64, bins.len())
+}
+
+/// True when the canvas is nearly flat (see the FLAT_* thresholds): no geographic
+/// content worth compositing — treat like a non-map body and fall back.
+pub(crate) fn basemap_is_flat(rgba: &[u8]) -> bool {
+    let (share, bins) = basemap_flatness(rgba);
+    share >= FLAT_DOMINANT_SHARE || bins < FLAT_MIN_COLOR_BINS
+}
+
 /// Fetch the ArcGIS static basemap covering the rendered canvas. Returns RGBA8 pixels
 /// (WIDTH*HEIGHT*4) on success, None when every endpoint fails or returns a non-image
-/// body (ArcGIS answers errors as JSON even on HTTP 200 — the PNG decode rejects those).
+/// body (ArcGIS answers errors as JSON even on HTTP 200 — the PNG decode rejects those)
+/// or a nearly-flat blank tile (basemap_is_flat — e.g. an all-white PNG).
 async fn fetch_basemap(p: &Projection) -> Option<Vec<u8>> {
     let (min_x, min_y, max_x, max_y) = basemap_bbox(p);
     for base in ARCGIS_BASEMAPS {
@@ -1655,6 +1687,15 @@ async fn fetch_basemap(p: &Projection) -> Option<Vec<u8>> {
             continue;
         }
         match decode_rgba_png(&output.stdout) {
+            Some(pixels) if basemap_is_flat(&pixels) => {
+                let (share, bins) = basemap_flatness(&pixels);
+                eprintln!(
+                    "   warn: ArcGIS basemap at {base} is nearly flat (one color {:.0}%, {} color bins); trying next basemap",
+                    share * 100.0,
+                    bins
+                );
+                continue;
+            }
             Some(pixels) => return Some(pixels),
             None => {
                 eprintln!("   warn: ArcGIS basemap at {base} returned a non-map body; trying next basemap");
@@ -4698,6 +4739,33 @@ mod tests {
         // Wrong-sized images are rejected (no rescaling — alignment would break).
         let small = encode_rgba_png(&vec![0u8; 100 * 100 * 4], 100, 100).unwrap();
         assert!(decode_rgba_png(&small).is_none());
+    }
+
+    #[test]
+    fn basemap_all_white_is_flat() {
+        let white = super::test_render::flat_basemap([255, 255, 255]);
+        let (share, bins) = basemap_flatness(&white);
+        assert_eq!(bins, 1);
+        assert!((share - 1.0).abs() < 1e-9, "share {share}");
+        assert!(basemap_is_flat(&white));
+    }
+
+    #[test]
+    fn basemap_varied_gradient_is_not_flat() {
+        let (w, h) = (WIDTH as usize, HEIGHT as usize);
+        let mut rgba = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                rgba[i] = ((x % 16) * 16) as u8;
+                rgba[i + 1] = ((y % 16) * 16) as u8;
+                rgba[i + 2] = (((x + y) % 16) * 16) as u8;
+            }
+        }
+        let (share, bins) = basemap_flatness(&rgba);
+        assert!(bins >= FLAT_MIN_COLOR_BINS, "bins {bins}");
+        assert!(share < FLAT_DOMINANT_SHARE, "share {share}");
+        assert!(!basemap_is_flat(&rgba));
     }
 
     fn poi(id: &str, title: &str, lat: f64, lon: f64) -> PoiRow {

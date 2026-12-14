@@ -981,10 +981,10 @@ async fn planned_keys(conn: &Connection, plan_id: &str) -> Result<HashMap<String
 const GRID_MIN_SHARE: f64 = 0.40;
 /// Connected Overpass road-colored pixels that prove the road-web fallback.
 const ROAD_MIN_RUN: usize = 20;
-/// Flatness WARN: one color covers this share of the basemap area, or the
-/// basemap spans fewer than this many 4-bit color bins.
-const FLAT_DOMINANT_SHARE: f64 = 0.90;
-const FLAT_MIN_COLOR_BINS: usize = 8;
+// Flatness WARN thresholds live in snapshot_maps (single home, shared with
+// fetch_basemap's blank-tile rejection).
+use crate::snapshot_maps::{FLAT_DOMINANT_SHARE, FLAT_MIN_COLOR_BINS};
+
 /// Repeated-text WARN: horizontal luminance steps at least this sharp count as
 /// text edges; a stamp repeated every map tile shows up as edges that recur at a
 /// tile period.
