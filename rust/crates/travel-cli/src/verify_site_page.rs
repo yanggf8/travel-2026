@@ -8,9 +8,10 @@
 //! for a class name would hit the CSS. Only `<html lang>` and the notranslate
 //! `<meta>` are read outside the body (that is where they live).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use scraper::{ElementRef, Html, Selector};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::verify_site::{Check, Next};
@@ -56,6 +57,8 @@ pub(crate) struct MapFigure {
     pub(crate) legend: Vec<LegendItem>,
     /// `div.map-legend-day` blocks (a legend grouped by day).
     pub(crate) legend_day_blocks: usize,
+    /// Inside a `section.day` card (never the overview).
+    pub(crate) in_day_card: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -73,8 +76,35 @@ pub(crate) struct VariantBlock {
     pub(crate) of: Option<i64>,
     /// `data-day` of the nearest enclosing `section.day` card, if any.
     pub(crate) card_day: Option<i64>,
+    /// The `open` attribute — the worker serves every variant collapsed (without it).
     pub(crate) open: bool,
     pub(crate) summary: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DocumentLink {
+    pub(crate) key: String,
+    pub(crate) href: String,
+    pub(crate) summary: bool,
+    pub(crate) day: Option<i64>,
+    pub(crate) variant: bool,
+    /// Inside the 現在・接下來 card (a copy of today's day-card links).
+    pub(crate) now: bool,
+}
+
+/// The page's 目錄 (`nav.page-toc#toc`, worker render/mod.rs `page_toc`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Toc {
+    /// `href` of every link inside the nav, as written.
+    pub(crate) hrefs: Vec<String>,
+    /// A floating `a.toc-fab[href="#toc"]` back link exists.
+    pub(crate) back_link: bool,
+    /// How many `nav.page-toc` the page has (exactly one is right).
+    pub(crate) navs: usize,
+    /// `input[type=search]` inside the nav, and whether its `.toc-search` box is
+    /// served `hidden` (the inline script un-hides it; no dead box without JS).
+    pub(crate) search_input: bool,
+    pub(crate) search_served_hidden: bool,
 }
 
 /// Everything layer 1 reads from one page.
@@ -101,6 +131,24 @@ pub(crate) struct PageDoc {
     pub(crate) stay_photos: Vec<String>,
     pub(crate) stay_minimaps: Vec<String>,
     pub(crate) voucher_hrefs: Vec<String>,
+    pub(crate) document_links: Vec<DocumentLink>,
+    pub(crate) toc: Option<Toc>,
+    /// Every element `id` inside `<body>`.
+    pub(crate) ids: HashSet<String>,
+    /// Element ids that occur more than once (a fragment link to one is ambiguous).
+    pub(crate) duplicate_ids: Vec<String>,
+    /// `id` of each `section.day[data-day]` card (None = card without an id).
+    pub(crate) day_card_ids: Vec<(String, Option<String>)>,
+    /// Each collapsible block `details[data-block]`: (key, served open).
+    pub(crate) blocks: Vec<(String, bool)>,
+    /// `data-block` keys served with `data-today` (today's day card during the trip).
+    pub(crate) today_blocks: Vec<String>,
+    /// `section.now-card#sec-now` exists (the page thinks the trip is in progress).
+    pub(crate) now_card: bool,
+    /// `data-now-date` of `section.now-card#sec-now` (the date the worker's clock says it is).
+    pub(crate) now_date: Option<String>,
+    /// `section.quick-info#sec-quick` exists.
+    pub(crate) quick_info: bool,
 }
 
 pub(crate) fn parse_page(html: &str) -> PageDoc {
@@ -151,6 +199,8 @@ pub(crate) fn parse_page(html: &str) -> PageDoc {
     let img = sel("img");
     let day_block = sel("div.map-legend-day");
     let mut seen_summary = false;
+    // The overview is the first map figure outside the day cards (they precede
+    // the reference group since 2026-11-12) that is not an inset.
     for el in body.select(&sel("figure.map-frame, section.booking-summary")) {
         if el.value().name() == "section" {
             out.booking_summary |= has_class(el, "summary-box");
@@ -168,13 +218,24 @@ pub(crate) fn parse_page(html: &str) -> PageDoc {
                 }
             })
             .collect();
-        if !seen_summary && out.overview.is_none() && out.figures.is_empty() && !has_class(el, "map-frame--inset") {
+        let in_day_card = el
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|a| a.value().name() == "section" && has_class(a, "day"));
+        let first_outside_days = !out.figures.iter().any(|f| !f.in_day_card);
+        if !seen_summary
+            && out.overview.is_none()
+            && !in_day_card
+            && first_outside_days
+            && !has_class(el, "map-frame--inset")
+        {
             out.overview = Some(out.figures.len());
         }
         out.figures.push(MapFigure {
             key: el.value().attr("data-map-key").map(str::to_string),
             img_src: el.select(&img).next().and_then(|i| i.value().attr("src")).map(str::to_string),
             missing_frame: has_class(el, "map-missing"),
+            in_day_card,
             legend,
             legend_day_blocks: el.select(&day_block).count(),
         });
@@ -191,6 +252,47 @@ pub(crate) fn parse_page(html: &str) -> PageDoc {
         });
     }
     out.day_cards = body.select(&sel("section.day")).count();
+    for id in body.select(&sel("[id]")).filter_map(|e| e.value().attr("id")) {
+        if !out.ids.insert(id.to_string()) && !out.duplicate_ids.iter().any(|d| d == id) {
+            out.duplicate_ids.push(id.to_string());
+        }
+    }
+    out.day_card_ids = body
+        .select(&sel("section.day[data-day]"))
+        .map(|e| {
+            (
+                e.value().attr("data-day").unwrap_or("").trim().to_string(),
+                e.value().attr("id").map(str::to_string),
+            )
+        })
+        .collect();
+    out.blocks = body
+        .select(&sel("details[data-block]"))
+        .map(|d| (d.value().attr("data-block").unwrap_or("").to_string(), d.value().attr("open").is_some()))
+        .collect();
+    out.today_blocks = body
+        .select(&sel("details[data-block][data-today]"))
+        .map(|d| d.value().attr("data-block").unwrap_or("").to_string())
+        .collect();
+    let now_el = body.select(&sel("section.now-card#sec-now")).next();
+    out.now_card = now_el.is_some();
+    out.now_date = now_el.and_then(|e| e.value().attr("data-now-date")).map(str::to_string);
+    out.quick_info = body.select(&sel("section.quick-info#sec-quick")).next().is_some();
+    if let Some(nav) = body.select(&sel("nav.page-toc#toc")).next() {
+        out.toc = Some(Toc {
+            hrefs: nav
+                .select(&sel("a[href]"))
+                .filter_map(|a| a.value().attr("href").map(str::to_string))
+                .collect(),
+            back_link: body.select(&sel("a.toc-fab[href=\"#toc\"]")).next().is_some(),
+            navs: body.select(&sel("nav.page-toc")).count(),
+            search_input: nav.select(&sel("input[type=search]")).next().is_some(),
+            search_served_hidden: nav
+                .select(&sel(".toc-search"))
+                .next()
+                .is_some_and(|b| b.value().attr("hidden").is_some()),
+        });
+    }
     let summary = sel("summary.day-variant-summary");
     for d in body.select(&sel("details.day-variant")) {
         out.variants.push(VariantBlock {
@@ -223,6 +325,25 @@ pub(crate) fn parse_page(html: &str) -> PageDoc {
         .select(&sel("a.voucher-link"))
         .filter_map(|a| a.value().attr("href").map(str::to_string))
         .collect();
+    for a in body.select(&sel("a.doc-link")) {
+        let ancestors = a.ancestors().filter_map(ElementRef::wrap).collect::<Vec<_>>();
+        out.document_links.push(DocumentLink {
+            key: a.value().attr("data-doc").unwrap_or("").to_string(),
+            href: a.value().attr("href").unwrap_or("").to_string(),
+            summary: ancestors.iter().any(|el| {
+                el.value().name() == "section" && has_class(*el, "plan-documents")
+            }),
+            day: ancestors
+                .iter()
+                .find(|el| el.value().name() == "section" && has_class(**el, "day"))
+                .and_then(|el| el.value().attr("data-day"))
+                .and_then(|value| value.parse().ok()),
+            variant: ancestors.iter().any(|el| {
+                el.value().name() == "details" && has_class(*el, "day-variant")
+            }),
+            now: ancestors.iter().any(|el| el.value().name() == "section" && has_class(*el, "now-card")),
+        });
+    }
     out
 }
 
@@ -356,6 +477,148 @@ pub(crate) fn page_checks(http: u16, doc: &PageDoc, lang: Lang, plan_id: &str) -
     out
 }
 
+/// The 目錄 / collapsible-block checks (worker render/mod.rs `page_toc`): the page
+/// has `nav.page-toc#toc` and the floating `a.toc-fab` back link; every TOC link
+/// is a fragment that resolves to an element id on the page; every main day card
+/// has an id the TOC links to; the search box (`input[type=search]`) is in the
+/// nav, served hidden; every `details[data-block]` is served open (the
+/// collapsed state is a reader's choice, restored client-side, never the served
+/// default) — except, while the trip is in progress (`section.now-card` on the
+/// page), the day cards other than today's, which the worker serves collapsed;
+/// today's (`data-today`) must be open.
+pub(crate) fn toc_checks(doc: &PageDoc) -> Vec<(&'static str, Check)> {
+    let Some(toc) = &doc.toc else {
+        return vec![(
+            "toc",
+            Check::fail("no nav.page-toc#toc on the page (live worker predates the TOC)", Some(Next::Deploy)),
+        )];
+    };
+    let mut problems = Vec::new();
+    if toc.hrefs.is_empty() {
+        problems.push("the TOC has no links".to_string());
+    }
+    if toc.navs > 1 {
+        problems.push(format!("{} nav.page-toc on the page (exactly one)", toc.navs));
+    }
+    if !doc.duplicate_ids.is_empty() {
+        problems.push(format!("duplicate element id(s): {}", doc.duplicate_ids.join(", ")));
+    }
+    let mut linked = HashSet::new();
+    for href in &toc.hrefs {
+        match href.strip_prefix('#') {
+            Some(id) if !id.is_empty() => {
+                if doc.ids.contains(id) {
+                    linked.insert(id);
+                } else {
+                    problems.push(format!("link {href} resolves to no element id"));
+                }
+            }
+            _ => problems.push(format!("link {href:?} is not an in-page #fragment")),
+        }
+    }
+    for (day, id) in &doc.day_card_ids {
+        match id {
+            None => problems.push(format!("day {day} card has no id")),
+            Some(id) if !linked.contains(id.as_str()) => problems.push(format!("day {day} card (#{id}) is not in the TOC")),
+            Some(_) => {}
+        }
+    }
+    if !toc.back_link {
+        problems.push("no floating a.toc-fab[href=#toc] back link".to_string());
+    }
+    // A TOC without the search box is a live worker older than the search
+    // (2026-11-12) — the failure then points at a deploy.
+    let stale_worker = !toc.search_input;
+    if !toc.search_input {
+        problems.push("no input[type=search] in the TOC (live worker predates the search)".to_string());
+    } else if !toc.search_served_hidden {
+        problems.push("the TOC search box is not served hidden (a dead box without JS)".to_string());
+    }
+    let day_keys: HashSet<&str> = doc.day_card_ids.iter().filter_map(|(_, id)| id.as_deref()).collect();
+    let closed: Vec<&str> = doc
+        .blocks
+        .iter()
+        .filter(|(k, open)| {
+            !open && !(doc.now_card && day_keys.contains(k.as_str()) && !doc.today_blocks.contains(k))
+        })
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if !closed.is_empty() {
+        problems.push(format!("block(s) served collapsed (must be open): {}", closed.join(", ")));
+    }
+    if doc.now_card && doc.today_blocks.len() != 1 {
+        problems.push(format!("trip in progress but {} day card(s) marked data-today (exactly one)", doc.today_blocks.len()));
+    }
+    let check = if problems.is_empty() {
+        Check::pass(format!(
+            "{} TOC link(s) resolve, {} day card(s) listed, {} block(s) served open",
+            toc.hrefs.len(),
+            doc.day_card_ids.len(),
+            doc.blocks.len()
+        ))
+    } else {
+        Check::fail(problems.join("; "), stale_worker.then_some(Next::Deploy))
+    };
+    vec![("toc", check)]
+}
+
+/// The `?at=` clock pin for the page checks: noon destination local time on the day before the
+/// plan's first main day — outside the trip window, so the page is served in its
+/// deterministic all-open shape. None when the date does not parse.
+pub(crate) fn outside_trip_pin(first_main_day: &str) -> Option<String> {
+    let day = chrono::NaiveDate::parse_from_str(first_main_day.trim(), "%Y-%m-%d").ok()?;
+    Some(format!("{}T12:00", day.pred_opt()?.format("%Y-%m-%d")))
+}
+
+/// Where the page's clock pin sits relative to the trip, for [`quick_checks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuickPin {
+    /// Pinned outside the trip window: no now card may render.
+    Outside,
+    /// `--at` falls on a main day (the date, `YYYY-MM-DD`): the now card must render for it.
+    Inside(String),
+    /// No trip dates and no `--at`: the now card is not judged.
+    None,
+}
+
+/// The 現在・接下來 / 常用資訊 checks on a page fetched with the clock pinned per `pin`:
+/// `Outside` — no now card (one means the worker ignored `?at=` or the pin is wrong);
+/// `Inside` — `section.now-card#sec-now` present with `data-now-date` = the `--at` date;
+/// `None` — not judged. When the plan has flights the 常用資訊 card
+/// (`section.quick-info#sec-quick`) must be on the page in every case.
+pub(crate) fn quick_checks(doc: &PageDoc, pin: &QuickPin, has_flights: bool) -> Vec<(&'static str, Check)> {
+    let mut problems = Vec::new();
+    match pin {
+        QuickPin::Outside if doc.now_card => {
+            problems.push("section.now-card rendered with ?at= pinned outside the trip window".to_string());
+        }
+        QuickPin::Inside(date) if !doc.now_card => {
+            problems.push(format!("no section.now-card#sec-now although ?at= ({date}) falls on a trip day"));
+        }
+        QuickPin::Inside(date) if doc.now_date.as_deref() != Some(date.as_str()) => {
+            problems.push(format!(
+                "section.now-card data-now-date is {:?}, want the ?at= date {date}",
+                doc.now_date.as_deref().unwrap_or("")
+            ));
+        }
+        _ => {}
+    }
+    if has_flights && !doc.quick_info {
+        problems.push("the plan has flights but no section.quick-info#sec-quick (常用資訊)".to_string());
+    }
+    let check = if problems.is_empty() {
+        let head = match pin {
+            QuickPin::Outside => "no now card outside the trip".to_string(),
+            QuickPin::Inside(date) => format!("now card present (at={date})"),
+            QuickPin::None => "no trip dates (now card not checked)".to_string(),
+        };
+        Check::pass(format!("{head}; 常用資訊 {}", if doc.quick_info { "present" } else { "absent (no flights)" }))
+    } else {
+        Check::fail(problems.join("; "), Some(Next::Deploy))
+    };
+    vec![("quick", check)]
+}
+
 /// True when `text` holds `prefix{n}suffix` where a digit does not continue `n`.
 fn mentions_day(text: &str, prefix: &str, n: i64, suffix: &str) -> bool {
     let needle = format!("{prefix}{n}{suffix}");
@@ -369,7 +632,8 @@ fn mentions_day(text: &str, prefix: &str, n: i64, suffix: &str) -> bool {
 /// variant day_number -> (main day, EN label); `trip_days` the number of trip
 /// days (variants excluded); `labels` maps each main day to its variants' labels in the page
 /// language (each must match one block's summary, one-to-one). A plan with no variants and a page with no
-/// variant blocks yields no findings, so plain plans report exactly as before.
+/// variant blocks yields no findings, so plain plans report exactly as before. Each block must be
+/// served collapsed (no `open` attribute): the main plan reads first.
 pub(crate) fn variant_checks(
     doc: &PageDoc,
     variants: &HashMap<i64, (i64, Option<String>)>,
@@ -407,8 +671,8 @@ pub(crate) fn variant_checks(
                 card.map_or("no data-day card".to_string(), |c| format!("the card for day {c}"))
             )),
         }
-        if !v.open {
-            problems.push(format!("day-variant of day {name} is collapsed (no open attribute)"));
+        if v.open {
+            problems.push(format!("day-variant of day {name} is served open (must be collapsed: no open attribute)"));
         }
         if v.summary.is_empty() {
             problems.push(format!("day-variant of day {name} has an empty summary"));
@@ -445,7 +709,7 @@ pub(crate) fn variant_checks(
         }
     }
     let check = if problems.is_empty() {
-        Check::pass(format!("{} day variant(s) open inside their main day cards", doc.variants.len()))
+        Check::pass(format!("{} day variant(s) collapsed inside their main day cards", doc.variants.len()))
     } else {
         Check::fail(problems.join("; "), None)
     };
@@ -750,6 +1014,181 @@ pub(crate) fn external_image_verdict(http: u16, content_type: &str, len: usize) 
     }
 }
 
+fn document_identity_error(
+    link: &DocumentLink,
+    expected: &[travel_db::repo::plan_documents::PlanDocument],
+) -> Option<String> {
+    let Some(document) = expected.iter().find(|document| document.doc_key == link.key) else {
+        return Some(format!("unknown data-doc {:?}", link.key));
+    };
+    let base = Url::parse("https://dashboard.invalid/").expect("static base url");
+    let url = match base.join(&link.href) {
+        Ok(url) => url,
+        Err(error) => return Some(format!("data-doc {} has an invalid href: {error}", link.key)),
+    };
+    let expected_path = format!("/voucher/{}", document.r2_key);
+    if url.path() != expected_path {
+        return Some(format!(
+            "data-doc {} has href path {}, expected {expected_path}",
+            link.key,
+            url.path()
+        ));
+    }
+    // M2: the worker versions every local voucher link with the document's own
+    // sha256 prefix (render/summary.rs voucher_href appends `?v=<sha256[..12]>`
+    // when the sha is long enough) so the SW can cache PDFs by content. The
+    // same slice here: a missing or wrong `v` means a viewer may load a
+    // network-first unversioned URL (or a stale cached PDF after a re-upload).
+    if let Some(want) = document.sha256.get(..12) {
+        let versions: Vec<String> = url
+            .query_pairs()
+            .filter(|(k, _)| k == "v")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        if versions.len() != 1 || versions[0] != want {
+            return Some(match versions.first() {
+                None => format!(
+                    "data-doc {} link carries no ?v= version key (expected v={}, the plan_documents.sha256 prefix)",
+                    link.key, want
+                ),
+                Some(v) => format!(
+                    "data-doc {} link v={v}, expected {want} (the plan_documents.sha256 prefix)",
+                    link.key
+                ),
+            });
+        }
+    }
+    None
+}
+
+pub(crate) fn valid_document_hrefs(
+    doc: &PageDoc,
+    expected: &[travel_db::repo::plan_documents::PlanDocument],
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for link in &doc.document_links {
+        if document_identity_error(link, expected).is_none() {
+            out.entry(link.key.clone()).or_insert_with(|| link.href.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn document_placement_checks(
+    doc: &PageDoc,
+    expected: &[travel_db::repo::plan_documents::PlanDocument],
+) -> Vec<(String, Check)> {
+    let mut out = Vec::new();
+    if expected.is_empty() && doc.document_links.is_empty() {
+        return vec![("summary".to_string(), Check::pass("no plan documents"))];
+    }
+
+    let mut summary_counts: HashMap<String, usize> = HashMap::new();
+    for link in doc.document_links.iter().filter(|link| link.summary) {
+        *summary_counts.entry(link.key.clone()).or_default() += 1;
+    }
+    let mut summary_problems = Vec::new();
+    for document in expected {
+        match summary_counts.get(&document.doc_key).copied().unwrap_or(0) {
+            0 => summary_problems.push(format!("missing {}", document.doc_key)),
+            1 => {}
+            count => summary_problems.push(format!("duplicate {} ({count} links)", document.doc_key)),
+        }
+    }
+    for (key, count) in &summary_counts {
+        if !expected.iter().any(|document| &document.doc_key == key) {
+            summary_problems.push(format!("unexpected {key} ({count} links)"));
+        }
+    }
+    out.push((
+        "summary".to_string(),
+        if summary_problems.is_empty() {
+            Check::pass(format!("{} summary document link(s)", expected.len()))
+        } else {
+            Check::fail(
+                format!("summary document keys differ: {}", summary_problems.join(", ")),
+                Some(Next::Deploy),
+            )
+        },
+    ));
+
+    for (index, link) in doc.document_links.iter().enumerate() {
+        if let Some(error) = document_identity_error(link, expected) {
+            out.push((
+                format!("identity-{}", index + 1),
+                Check::fail(error, Some(Next::Deploy)),
+            ));
+        }
+    }
+    if doc.document_links.iter().any(|link| link.variant) {
+        out.push((
+            "variants".to_string(),
+            Check::fail("a document link rendered inside a day-variant block", Some(Next::Deploy)),
+        ));
+    }
+    for (index, link) in doc.document_links.iter().enumerate().filter(|(_, link)| !link.variant) {
+        match link.day {
+            Some(day) => {
+                if let Some(document) = expected.iter().find(|document| document.doc_key == link.key)
+                    && !document.days.contains(&day)
+                {
+                    out.push((
+                        format!("unexpected-day-{}", index + 1),
+                        Check::fail(
+                            format!("unexpected day placement: {} is not mapped to day {day}", link.key),
+                            Some(Next::Deploy),
+                        ),
+                    ));
+                }
+            }
+            None if !link.summary && !link.now => out.push((
+                format!("placement-{}", index + 1),
+                Check::fail(
+                    format!("{} is outside the summary and main day cards", link.key),
+                    Some(Next::Deploy),
+                ),
+            )),
+            None => {}
+        }
+    }
+    for document in expected {
+        for day in &document.days {
+            let found = doc.document_links.iter().any(|link| {
+                link.key == document.doc_key
+                    && link.day == Some(*day)
+                    && !link.variant
+                    && document_identity_error(link, expected).is_none()
+            });
+            out.push((
+                format!("{}:day-{day}", document.doc_key),
+                if found {
+                    Check::pass(format!("{} linked in day {day}", document.doc_key))
+                } else {
+                    Check::fail(
+                        format!("{} has no valid doc-link in the main day {day} card", document.doc_key),
+                        Some(Next::Deploy),
+                    )
+                },
+            ));
+        }
+    }
+    out
+}
+
+pub(crate) fn document_verdict(http: u16, body: &[u8], expected_sha256: &str) -> Check {
+    if http != 200 {
+        return Check::fail(format!("HTTP {http}: document PDF could not be fetched"), None);
+    }
+    if !body.starts_with(b"%PDF-") {
+        return Check::fail(format!("HTTP 200 but the {}-byte body is not a PDF", body.len()), None);
+    }
+    let actual = format!("{:x}", Sha256::digest(body));
+    if actual != expected_sha256 {
+        return Check::fail("document PDF sha256 differs from plan_documents.sha256", None);
+    }
+    Check::pass(format!("PDF, {} bytes, sha256 matches", body.len()))
+}
+
 /// Resolve a voucher link: Ok(url) for a `/voucher/*` link that carries the
 /// page's own token; Err(check) otherwise. Never puts the URL or token in the
 /// check text.
@@ -804,10 +1243,20 @@ mod tests {
         format!(
             "<figure class=\"map-frame\" data-map-key=\"plan.png\"><img class=\"planmap\" alt=\"景點總覽\" src=\"/map/p-1/plan.png?v=abc123\"><figcaption>景點總覽</figcaption>{LEGEND_FLAT}</figure>\
              <div class=\"map-insets\"><figure class=\"map-frame map-frame--inset map-missing\" data-map-key=\"plan-logistics.png\"><div class=\"map-missing-box\">地圖尚未產生</div><figcaption>機場</figcaption></figure></div>\
-             <section class=\"booking-summary summary-box\"><h2>住宿</h2></section>\
-             <section class=\"day day-arrival\"><div class=\"day-map-stack\"><figure class=\"map-frame map-missing\" data-map-key=\"day-1.png\"><div class=\"map-missing-box\">地圖尚未產生</div><figcaption>第 1 天路線</figcaption></figure></div></section>{extra}"
+             <section class=\"booking-summary summary-box\" id=\"sec-summary\"><details data-block=\"sec-summary\" open><summary><h2>預訂總表</h2></summary><h2>住宿</h2></details></section>\
+             {TOC}\
+             <section class=\"day day-arrival\" data-day=\"1\" id=\"day-1\"><details data-block=\"day-1\" open><summary><h2>第 1 天</h2></summary><div class=\"day-body\"><div class=\"day-map-stack\"><figure class=\"map-frame map-missing\" data-map-key=\"day-1.png\"><div class=\"map-missing-box\">地圖尚未產生</div><figcaption>第 1 天路線</figcaption></figure></div></div></details></section>{extra}"
         )
     }
+
+    /// The worker's 目錄 for the fixture page (summary + day 1) with its back link.
+    const TOC: &str = "<nav class=\"page-toc\" id=\"toc\" aria-label=\"目錄\"><div class=\"toc-head\"><h2>目錄</h2>\
+        <div class=\"toc-actions\"><button type=\"button\" class=\"toc-btn\" data-blocks=\"close\" hidden>全部收合</button>\
+        <button type=\"button\" class=\"toc-btn\" data-blocks=\"open\" hidden>全部展開</button></div></div>\
+        <div class=\"toc-search\" role=\"search\" hidden><div class=\"toc-search-row\"><input type=\"search\" class=\"toc-search-input\">\
+        <button type=\"button\" class=\"toc-btn toc-search-clear\" hidden>清除</button></div><ol class=\"search-results\" hidden></ol></div><ol class=\"toc-list\">\
+        <li><a href=\"#sec-summary\">預訂總表</a></li><li><a class=\"toc-day\" href=\"#day-1\"><span class=\"toc-day-n\">第 1 天</span></a></li>\
+        </ol></nav><a class=\"toc-fab\" href=\"#toc\">↑ 目錄</a>";
 
     fn viewer_page(extra: &str) -> String {
         page("zh-TW", " data-plan-id=\"p-1\" data-view=\"viewer\"", &viewer_body(extra))
@@ -826,6 +1275,210 @@ mod tests {
         assert_eq!(doc.figures.len(), 3);
     }
 
+    fn toc_verdict(html: &str) -> Check {
+        let mut out = toc_checks(&parse_page(html));
+        assert_eq!(out.len(), 1);
+        let (layer, check) = out.remove(0);
+        assert_eq!(layer, "toc");
+        check
+    }
+
+    #[test]
+    fn a_page_whose_toc_resolves_passes() {
+        let c = toc_verdict(&viewer_page(""));
+        assert_eq!(c.level, Level::Pass, "{c:?}");
+        assert!(c.detail.contains("2 TOC link(s)") && c.detail.contains("1 day card(s)") && c.detail.contains("2 block(s)"), "{c:?}");
+        // The page script is not visible text, and no rule forbids it on a viewer page.
+        let page_with_script = viewer_page("<script>(function(){ var k='trip-blocks:'; })();</script>");
+        let doc = parse_page(&page_with_script);
+        assert!(!doc.visible_text.contains("trip-blocks"), "{}", doc.visible_text);
+        assert!(page_checks(200, &doc, Lang::Zh, "p-1").iter().all(|(_, c)| c.level == Level::Pass));
+    }
+
+    #[test]
+    fn a_page_without_the_toc_is_a_deploy_fail() {
+        let html = viewer_page("").replace(TOC, "");
+        let c = toc_verdict(&html);
+        assert_eq!(c.level, Level::Fail);
+        assert_eq!(c.next, Some(Next::Deploy), "{c:?}");
+        // The class named only in the inlined CSS does not count as the nav.
+        let css_only = page("zh-TW", "", "<p>nav.page-toc#toc</p>");
+        assert_eq!(toc_verdict(&css_only).level, Level::Fail);
+    }
+
+    #[test]
+    fn dangling_links_unlisted_days_closed_blocks_and_no_back_link_fail() {
+        let dangling = viewer_page("").replace("href=\"#day-1\"", "href=\"#day-9\"");
+        let c = toc_verdict(&dangling);
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("link #day-9 resolves to no element id"), "{c:?}");
+        assert!(c.detail.contains("day 1 card (#day-1) is not in the TOC"), "{c:?}");
+
+        let external = viewer_page("").replace("href=\"#sec-summary\"", "href=\"/?plan=p-1#sec-summary\"");
+        assert!(toc_verdict(&external).detail.contains("is not an in-page #fragment"));
+
+        let no_id = viewer_page("").replace(" id=\"day-1\"", "");
+        let c = toc_verdict(&no_id);
+        assert!(c.detail.contains("day 1 card has no id"), "{c:?}");
+
+        let dup = viewer_page("<section class=\"day day-full\" data-day=\"1\" id=\"day-1\"></section>");
+        let c = toc_verdict(&dup);
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("duplicate element id(s): day-1"), "{c:?}");
+
+        let two_navs = viewer_page(TOC);
+        let c = toc_verdict(&two_navs);
+        assert!(c.detail.contains("2 nav.page-toc on the page"), "{c:?}");
+
+        let closed = viewer_page("").replace("<details data-block=\"day-1\" open>", "<details data-block=\"day-1\">");
+        let c = toc_verdict(&closed);
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("served collapsed (must be open): day-1"), "{c:?}");
+
+        let no_back = viewer_page("").replace("<a class=\"toc-fab\" href=\"#toc\">↑ 目錄</a>", "");
+        assert!(toc_verdict(&no_back).detail.contains("no floating a.toc-fab"));
+    }
+
+    #[test]
+    fn the_toc_search_box_must_be_there_and_served_hidden() {
+        let shown = viewer_page("").replace("<div class=\"toc-search\" role=\"search\" hidden>", "<div class=\"toc-search\" role=\"search\">");
+        let c = toc_verdict(&shown);
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("search box is not served hidden"), "{c:?}");
+        let gone = viewer_page("").replace("<input type=\"search\" class=\"toc-search-input\">", "");
+        assert!(toc_verdict(&gone).detail.contains("no input[type=search] in the TOC"));
+    }
+
+    /// The fixture page during the trip: a now card, day 1 (today) open +
+    /// data-today, day 2 served collapsed.
+    fn trip_page(day2_open: &str, today_attr: &str) -> String {
+        let now = "<section class=\"now-card\" id=\"sec-now\" data-now-date=\"2026-11-14\"><details data-block=\"sec-now\" open><summary><h2>現在・接下來</h2></summary>\
+                   <div class=\"day-documents\"><a class=\"doc-link\" data-doc=\"flight\" href=\"/voucher/p-1/doc-flight.pdf?token=abc\">機票</a></div></details></section>";
+        let html = viewer_page(&format!(
+            "<section class=\"day day-full\" data-day=\"2\" id=\"day-2\"><details data-block=\"day-2\"{day2_open}><summary><h2>第 2 天</h2></summary></details></section>"
+        ))
+        .replace("<details data-block=\"day-1\" open>", &format!("<details data-block=\"day-1\"{today_attr}>"))
+        .replace("<li><a href=\"#sec-summary\">", "<li><a href=\"#sec-now\">現在</a></li><li><a href=\"#day-2\">第 2 天</a></li><li><a href=\"#sec-summary\">");
+        html.replace("<figure class=\"map-frame\" data-map-key=\"plan.png\">", &format!("{now}<figure class=\"map-frame\" data-map-key=\"plan.png\">"))
+    }
+
+    #[test]
+    fn during_the_trip_only_other_day_cards_may_be_served_collapsed() {
+        let c = toc_verdict(&trip_page("", " data-today open"));
+        assert_eq!(c.level, Level::Pass, "{c:?}");
+        // Today's card served collapsed is still a fail.
+        let c = toc_verdict(&trip_page("", " data-today"));
+        assert!(c.detail.contains("served collapsed (must be open): day-1"), "{c:?}");
+        // No today marker at all.
+        let c = toc_verdict(&trip_page("", " open"));
+        assert!(c.detail.contains("0 day card(s) marked data-today"), "{c:?}");
+        // A collapsed non-day block is never exempt.
+        let c = toc_verdict(&trip_page("", " data-today open").replace("<details data-block=\"sec-summary\" open>", "<details data-block=\"sec-summary\">"));
+        assert!(c.detail.contains("served collapsed (must be open): sec-summary"), "{c:?}");
+        // Without a now card the exemption is off.
+        let c = toc_verdict(&viewer_page("<section class=\"day day-full\" data-day=\"2\" id=\"day-2\"><details data-block=\"day-2\"><summary><h2>第 2 天</h2></summary></details></section>")
+            .replace("<li><a href=\"#sec-summary\">", "<li><a href=\"#day-2\">第 2 天</a></li><li><a href=\"#sec-summary\">"));
+        assert!(c.detail.contains("served collapsed (must be open): day-2"), "{c:?}");
+        // The now card's copy of a day's document link is not a misplaced link.
+        let doc = parse_page(&trip_page("", " data-today open"));
+        assert!(doc.document_links.iter().any(|l| l.now && l.day.is_none() && !l.summary), "{:?}", doc.document_links);
+        assert!(doc.now_card);
+        assert_eq!(doc.today_blocks, ["day-1"]);
+    }
+
+    #[test]
+    fn quick_checks_want_no_now_card_when_pinned_outside_and_quick_info_with_flights() {
+        let out = QuickPin::Outside;
+        let plain = parse_page(&viewer_page(""));
+        assert_eq!(quick_checks(&plain, &out, false)[0].1.level, Level::Pass);
+        let c = &quick_checks(&plain, &out, true)[0].1;
+        assert_eq!((c.level, c.next), (Level::Fail, Some(Next::Deploy)), "{c:?}");
+        assert!(c.detail.contains("no section.quick-info#sec-quick"), "{c:?}");
+        let quick = parse_page(&viewer_page("<section class=\"quick-info\" id=\"sec-quick\"></section>"));
+        assert_eq!(quick_checks(&quick, &out, true)[0].1.level, Level::Pass);
+        let trip = parse_page(&trip_page("", " data-today open"));
+        assert!(quick_checks(&trip, &out, false)[0].1.detail.contains("now-card rendered with ?at= pinned outside"));
+        // No trip dates and no --at → the now card is not judged.
+        let c = &quick_checks(&trip, &QuickPin::None, false)[0].1;
+        assert_eq!(c.level, Level::Pass);
+        assert!(c.detail.contains("no trip dates"), "{c:?}");
+        assert!(quick_checks(&plain, &out, false)[0].1.detail.contains("no now card outside the trip"));
+        assert!(!quick_checks(&plain, &out, false)[0].1.detail.contains("no trip dates"));
+    }
+
+    #[test]
+    fn quick_checks_want_the_now_card_for_the_at_date_when_pinned_inside() {
+        let inside = QuickPin::Inside("2026-11-14".to_string());
+        let trip = parse_page(&trip_page("", " data-today open"));
+        assert_eq!(trip.now_date.as_deref(), Some("2026-11-14"));
+        let c = &quick_checks(&trip, &inside, false)[0].1;
+        assert_eq!(c.level, Level::Pass, "{c:?}");
+        assert!(c.detail.contains("now card present (at=2026-11-14)"), "{c:?}");
+        assert!(!c.detail.contains("no trip dates"), "{c:?}");
+        // No now card although --at is on a trip day.
+        let plain = parse_page(&viewer_page(""));
+        let c = &quick_checks(&plain, &inside, false)[0].1;
+        assert_eq!((c.level, c.next), (Level::Fail, Some(Next::Deploy)), "{c:?}");
+        assert!(c.detail.contains("no section.now-card#sec-now") && c.detail.contains("2026-11-14"), "{c:?}");
+        // Now card for another date.
+        let c = &quick_checks(&trip, &QuickPin::Inside("2026-11-15".to_string()), false)[0].1;
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("data-now-date"), "{c:?}");
+        // quick-info is still required with flights.
+        assert_eq!(quick_checks(&trip, &inside, true)[0].1.level, Level::Fail);
+    }
+
+    #[test]
+    fn outside_trip_pin_is_the_day_before() {
+        assert_eq!(outside_trip_pin("2026-11-12").as_deref(), Some("2026-11-11T12:00"));
+        assert_eq!(outside_trip_pin("2026-03-01").as_deref(), Some("2026-02-28T12:00"));
+        assert_eq!(outside_trip_pin("2026-11-xx"), None);
+    }
+
+    #[test]
+    fn the_overview_is_the_first_map_outside_the_day_cards() {
+        // Since the reorder the day cards (with their maps) come first.
+        let html = page(
+            "zh-TW",
+            " data-plan-id=\"p-1\" data-view=\"viewer\"",
+            "<section class=\"day day-full\" data-day=\"1\" id=\"day-1\"><details data-block=\"day-1\" open><summary><h2>第 1 天</h2></summary>\
+             <figure class=\"map-frame\" data-map-key=\"day-1.png\"><img src=\"/map/p-1/day-1.png?v=1\"></figure></details></section>\
+             <figure class=\"map-frame\" data-map-key=\"plan.png\"><img src=\"/map/p-1/plan.png?v=1\"></figure>\
+             <section class=\"booking-summary summary-box\" id=\"sec-summary\"></section>",
+        );
+        let doc = parse_page(&html);
+        assert_eq!(doc.overview, Some(1));
+        assert!(doc.figures[0].in_day_card && !doc.figures[1].in_day_card);
+        // An inset first outside the day cards is still not the overview.
+        let inset_first = html.replace(
+            "<figure class=\"map-frame\" data-map-key=\"plan.png\">",
+            "<figure class=\"map-frame map-frame--inset\" data-map-key=\"plan-airport.png\"></figure><figure class=\"map-frame\" data-map-key=\"plan.png\">",
+        );
+        assert_eq!(parse_page(&inset_first).overview, None);
+    }
+
+    #[test]
+    fn day_cards_inside_details_keep_variants_and_documents_attributed() {
+        // Worker shape: the variant and the day's doc link sit inside the card's
+        // own <details data-block>, inside .day-body.
+        let html = viewer_page("").replace(
+            "<div class=\"day-map-stack\">",
+            "<div class=\"day-documents\"><a class=\"doc-link\" data-doc=\"flight\" href=\"/voucher/p-1/doc-flight.pdf?token=abc\">機票</a></div>\
+             <details class=\"day-variant\" data-variant-of=\"1\"><summary class=\"day-variant-summary\">替代方案：雨天</summary><div class=\"day-variant-body\"></div></details>\
+             <div class=\"day-map-stack\">",
+        );
+        let doc = parse_page(&html);
+        assert_eq!(doc.day_cards, 1);
+        assert_eq!(doc.variants.len(), 1);
+        assert_eq!(doc.variants[0].card_day, Some(1));
+        assert!(!doc.variants[0].open);
+        assert_eq!(doc.variants[0].summary, "替代方案：雨天");
+        let link = &doc.document_links[0];
+        assert_eq!((link.day, link.variant, link.summary), (Some(1), false, false));
+        // The variant is not a data-block, so it never counts as a closed block.
+        assert_eq!(toc_verdict(&html).level, Level::Pass);
+    }
+
     fn variants_of(pairs: &[(i64, i64)]) -> HashMap<i64, (i64, Option<String>)> {
         pairs.iter().map(|(v, m)| (*v, (*m, Some("Rainy".to_string())))).collect()
     }
@@ -836,7 +1489,7 @@ mod tests {
         ))
     }
 
-    const GOOD_VARIANT: &str = "<details class=\"day-variant\" data-variant-of=\"2\" open><summary class=\"day-variant-summary\">替代方案：雨天</summary><div class=\"day-variant-body\"><div class=\"theme\">第 2 天 · 雨天</div></div></details>";
+    const GOOD_VARIANT: &str = "<details class=\"day-variant\" data-variant-of=\"2\"><summary class=\"day-variant-summary\">替代方案：雨天</summary><div class=\"day-variant-body\"><div class=\"theme\">第 2 天 · 雨天</div></div></details>";
 
     fn labels_of(pairs: &[(i64, &str)]) -> HashMap<i64, Vec<String>> {
         let mut m: HashMap<i64, Vec<String>> = HashMap::new();
@@ -899,10 +1552,12 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_variant_fails() {
-        let closed = GOOD_VARIANT.replace(" open>", ">");
-        let c = variant_verdict(&variant_html(&closed), &variants_of(&[(3, 2)]));
+    fn open_variant_fails() {
+        let open = GOOD_VARIANT.replace("data-variant-of=\"2\">", "data-variant-of=\"2\" open>");
+        assert_ne!(open, GOOD_VARIANT);
+        let c = variant_verdict(&variant_html(&open), &variants_of(&[(3, 2)]));
         assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("served open"), "{c:?}");
     }
 
     #[test]
@@ -1229,7 +1884,10 @@ mod tests {
             <div class=\"booking-cand-detail\"><div class=\"candidate-gallery\"><figure class=\"candidate-gallery-item\"><a href=\"u\"><img class=\"candidate-gallery-img\" src=\"https://img.example/1.jpg\" alt=\"h\"></a></figure></div>\
             <div class=\"cand-minimap\"><a class=\"cand-minimap-link\" href=\"m\"><img class=\"cand-minimap-img\" src=\"https://server.arcgisonline.com/mm\" alt=\"\"></a></div></div>\
             <div class=\"candidate-gallery\"><img class=\"candidate-gallery-img\" src=\"https://img.example/candidate-only.jpg\"></div>\
-            <a class=\"voucher-link\" href=\"/voucher/p-1/v.pdf?token=abc\" target=\"_blank\">📄</a>";
+            <a class=\"voucher-link\" href=\"/voucher/p-1/v.pdf?token=abc\" target=\"_blank\">📄</a>\
+            <section class=\"plan-documents\"><a class=\"doc-link\" data-doc=\"flight\" href=\"/voucher/p-1/doc-flight.pdf?token=abc\">機票</a></section>\
+            <section class=\"day\" data-day=\"1\"><a class=\"doc-link\" data-doc=\"flight\" href=\"/voucher/p-1/doc-flight.pdf?token=abc\">機票</a>\
+            <details class=\"day-variant\"><a class=\"doc-link\" data-doc=\"wrong\" href=\"/voucher/p-1/doc-wrong.pdf?token=abc\">錯</a></details></section>";
         let doc = parse_page(&viewer_page(extra));
         let c = doc.companion.as_ref().unwrap();
         assert_eq!(c.cards, 2);
@@ -1238,6 +1896,189 @@ mod tests {
         assert_eq!(doc.stay_photos, ["https://img.example/1.jpg"]);
         assert_eq!(doc.stay_minimaps, ["https://server.arcgisonline.com/mm"]);
         assert_eq!(doc.voucher_hrefs, ["/voucher/p-1/v.pdf?token=abc"]);
+        assert_eq!(doc.document_links.len(), 3);
+        assert!(doc.document_links[0].summary);
+        assert_eq!(doc.document_links[1].day, Some(1));
+        assert!(!doc.document_links[1].variant);
+        assert!(doc.document_links[2].variant);
+    }
+
+    fn expected_documents() -> Vec<travel_db::repo::plan_documents::PlanDocument> {
+        vec![
+            travel_db::repo::plan_documents::PlanDocument {
+                doc_key: "A".into(),
+                r2_key: "p-1/doc-a.pdf".into(),
+                days: vec![1],
+                ..Default::default()
+            },
+            travel_db::repo::plan_documents::PlanDocument {
+                doc_key: "B".into(),
+                r2_key: "p-1/doc-b.pdf".into(),
+                days: vec![2],
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn no_plan_documents_is_one_quiet_pass() {
+        let checks = document_placement_checks(&parse_page(&viewer_page("")), &[]);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].1.level, Level::Pass);
+        assert_eq!(checks[0].1.detail, "no plan documents");
+    }
+
+    #[test]
+    fn document_placement_correct_page_passes() {
+        let html = viewer_page(
+            "<section class=\"plan-documents\">\
+             <a class=\"doc-link\" data-doc=\"A\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a>\
+             <a class=\"doc-link\" data-doc=\"B\" href=\"/voucher/p-1/doc-b.pdf?token=abc\"></a></section>\
+             <section class=\"day\" data-day=\"1\"><a class=\"doc-link\" data-doc=\"A\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a></section>\
+             <section class=\"day\" data-day=\"2\"><a class=\"doc-link\" data-doc=\"B\" href=\"/voucher/p-1/doc-b.pdf?token=abc\"></a></section>",
+        );
+        let doc = parse_page(&html);
+        let expected = expected_documents();
+        let checks = document_placement_checks(&doc, &expected);
+        assert!(checks.iter().all(|(_, check)| check.level == Level::Pass), "{checks:?}");
+        assert_eq!(valid_document_hrefs(&doc, &expected).len(), 2);
+    }
+
+    #[test]
+    fn duplicate_summary_link_names_missing_document() {
+        let html = viewer_page(
+            "<section class=\"plan-documents\">\
+             <a class=\"doc-link\" data-doc=\"A\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a>\
+             <a class=\"doc-link\" data-doc=\"A\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a></section>",
+        );
+        let checks = document_placement_checks(&parse_page(&html), &expected_documents());
+        let summary = checks.iter().find(|(key, _)| key == "summary").map(|(_, check)| check).unwrap();
+        assert_eq!(summary.level, Level::Fail);
+        assert!(summary.detail.contains("missing B"), "{summary:?}");
+        assert!(summary.detail.contains("duplicate A"), "{summary:?}");
+    }
+
+    #[test]
+    fn day_link_identity_must_match_its_data_doc() {
+        let html = viewer_page(
+            "<section class=\"plan-documents\">\
+             <a class=\"doc-link\" data-doc=\"A\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a>\
+             <a class=\"doc-link\" data-doc=\"B\" href=\"/voucher/p-1/doc-b.pdf?token=abc\"></a></section>\
+             <section class=\"day\" data-day=\"1\"><a class=\"doc-link\" data-doc=\"A\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a></section>\
+             <section class=\"day\" data-day=\"2\"><a class=\"doc-link\" data-doc=\"B\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a></section>",
+        );
+        let checks = document_placement_checks(&parse_page(&html), &expected_documents());
+        assert!(checks.iter().any(|(_, check)| {
+            check.level == Level::Fail
+                && check.detail.contains("data-doc B")
+                && check.detail.contains("/voucher/p-1/doc-a.pdf")
+        }), "{checks:?}");
+    }
+
+    #[test]
+    fn unexpected_day_placement_fails() {
+        let expected = expected_documents().into_iter().take(1).collect::<Vec<_>>();
+        let html = viewer_page(
+            "<section class=\"plan-documents\"><a class=\"doc-link\" data-doc=\"A\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a></section>\
+             <section class=\"day\" data-day=\"2\"><a class=\"doc-link\" data-doc=\"A\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a></section>",
+        );
+        let checks = document_placement_checks(&parse_page(&html), &expected);
+        assert!(checks.iter().any(|(key, check)| {
+            key.starts_with("unexpected-day-")
+                && check.level == Level::Fail
+                && check.detail.contains("A is not mapped to day 2")
+        }), "{checks:?}");
+    }
+
+    #[test]
+    fn document_links_inside_variants_still_fail() {
+        let expected = expected_documents().into_iter().take(1).collect::<Vec<_>>();
+        let html = viewer_page(
+            "<section class=\"plan-documents\"><a class=\"doc-link\" data-doc=\"A\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a></section>\
+             <section class=\"day\" data-day=\"1\"><details class=\"day-variant\"><a class=\"doc-link\" data-doc=\"A\" href=\"/voucher/p-1/doc-a.pdf?token=abc\"></a></details></section>",
+        );
+        let checks = document_placement_checks(&parse_page(&html), &expected);
+        assert!(checks.iter().any(|(key, check)| key == "variants" && check.level == Level::Fail), "{checks:?}");
+    }
+
+    /// Two documents with distinct sha256 lengths: A long enough to require a
+    /// `?v=` version key, B too short (the worker's voucher_href drops v then).
+    fn sha_documents() -> Vec<travel_db::repo::plan_documents::PlanDocument> {
+        vec![
+            travel_db::repo::plan_documents::PlanDocument {
+                doc_key: "A".into(),
+                r2_key: "p-1/doc-a.pdf".into(),
+                sha256: "a1b2c3d4e5f6789deadbeef".into(),
+                days: vec![1],
+                ..Default::default()
+            },
+            travel_db::repo::plan_documents::PlanDocument {
+                doc_key: "B".into(),
+                r2_key: "p-1/doc-b.pdf".into(),
+                sha256: "0123456789a".into(),
+                days: vec![2],
+                ..Default::default()
+            },
+        ]
+    }
+
+    /// The plan page with A's summary link carrying `a_v` (None = no ?v=) and
+    /// B's never carrying one (its sha256 is too short to require it).
+    fn sha_page(a_v: Option<&str>) -> String {
+        let a_href = match a_v {
+            Some(v) => format!("/voucher/p-1/doc-a.pdf?v={v}&token=abc"),
+            None => "/voucher/p-1/doc-a.pdf?token=abc".to_string(),
+        };
+        viewer_page(&format!(
+            "<section class=\"plan-documents\">\
+             <a class=\"doc-link\" data-doc=\"A\" href=\"{a_href}\"></a>\
+             <a class=\"doc-link\" data-doc=\"B\" href=\"/voucher/p-1/doc-b.pdf?token=abc\"></a></section> \
+             <section class=\"day\" data-day=\"1\"><a class=\"doc-link\" data-doc=\"A\" href=\"{a_href}\"></a></section>\
+             <section class=\"day\" data-day=\"2\"><a class=\"doc-link\" data-doc=\"B\" href=\"/voucher/p-1/doc-b.pdf?token=abc\"></a></section>",
+        ))
+    }
+
+    #[test]
+    fn document_identity_requires_the_v_key_to_be_the_sha256_prefix() {
+        let expected = sha_documents();
+        // Correct prefix on every A link → no identity FAIL at all.
+        let checks = document_placement_checks(&parse_page(&sha_page(Some("a1b2c3d4e5f6"))), &expected);
+        assert!(checks.iter().all(|(_, c)| c.level == Level::Pass), "{checks:?}");
+
+        // A link with no ?v= at all (a viewer would load it network-first, and a
+        // cached old PDF could survive a re-upload): identity FAIL.
+        let checks = document_placement_checks(&parse_page(&sha_page(None)), &expected);
+        let identity = checks.iter().filter(|(k, _)| k.starts_with("identity-")).collect::<Vec<_>>();
+        assert_eq!(identity.len(), 2, "{checks:?}"); // summary + day link
+        for (_, c) in &identity {
+            assert_eq!(c.level, Level::Fail, "{c:?}");
+            assert!(c.detail.contains("no ?v=") && c.detail.contains("a1b2c3d4e5f6"), "{c:?}");
+        }
+        // valid_document_hrefs must drop the identity-broken link too.
+        assert_eq!(valid_document_hrefs(&parse_page(&sha_page(None)), &expected).len(), 1);
+
+        // Wrong prefix: FAIL naming what it should be.
+        let checks = document_placement_checks(&parse_page(&sha_page(Some("deadbeefdead"))), &expected);
+        assert!(
+            checks.iter().any(|(k, c)| k.starts_with("identity-")
+                && c.level == Level::Fail
+                && c.detail.contains("deadbeefdead")
+                && c.detail.contains("a1b2c3d4e5f6")),
+            "{checks:?}"
+        );
+
+        // B's sha256 is too short for a version key: its bare link stays valid.
+        assert!(checks.iter().all(|(k, c)| !k.starts_with("identity-") || c.detail.contains("data-doc A")), "{checks:?}");
+    }
+
+    #[test]
+    fn document_pdf_requires_signature_and_matching_sha256() {
+        let body = b"%PDF-1.7\nfixture";
+        let sha = format!("{:x}", Sha256::digest(body));
+        assert_eq!(document_verdict(200, body, &sha).level, Level::Pass);
+        assert_eq!(document_verdict(200, body, "00").level, Level::Fail);
+        assert_eq!(document_verdict(200, b"<html>", &sha).level, Level::Fail);
+        assert_eq!(document_verdict(404, body, &sha).level, Level::Fail);
     }
 
     #[test]

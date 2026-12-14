@@ -12,8 +12,8 @@
 --     {"sql":"SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL"}},
 --     {"type":"close"}]}'
 --   then emit each `sql` verbatim, tables before indexes.
--- Generated: 2026-10-01
--- Tables: 139 | Indexes: 27
+-- Generated: 2026-11-20
+-- Tables: 151 | Indexes: 28
 -- =============================================================================
 
 -- ---------------------------------------------------------------------------
@@ -49,7 +49,7 @@ CREATE TABLE activities (
     notes TEXT,
     priority TEXT NOT NULL DEFAULT 'want' CHECK(priority IN ('must','want','optional')),
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  , poi_id TEXT, source TEXT NOT NULL DEFAULT 'confirmed');
+  , poi_id TEXT, source TEXT NOT NULL DEFAULT 'confirmed', record_status TEXT, record_note TEXT, lat REAL, lon REAL, geo_source TEXT, requested_by TEXT);
 
 CREATE TABLE activity_tags (
   activity_id TEXT NOT NULL, tag TEXT NOT NULL,
@@ -212,6 +212,14 @@ CREATE TABLE catalog_runs (
   changed_at TEXT NOT NULL
 );
 
+CREATE TABLE clothing_tip_items (
+  tip_id TEXT NOT NULL,
+  sort_order INTEGER NOT NULL,
+  item_zh TEXT NOT NULL,
+  item_en TEXT NOT NULL,
+  PRIMARY KEY (tip_id, sort_order)
+);
+
 CREATE TABLE clothing_tips (
   tip_id TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('temp_low_max','temp_high_max','temp_else','swing_min','rain_min')),
@@ -221,6 +229,24 @@ CREATE TABLE clothing_tips (
   text_en TEXT NOT NULL,
   updated_at DATETIME NOT NULL DEFAULT (datetime('now')),
   CHECK ((kind = 'temp_else') = (threshold IS NULL))
+);
+
+CREATE TABLE companion_option_stops (
+  plan_id TEXT NOT NULL,
+  option_key TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  label TEXT NOT NULL,
+  lat REAL,
+  lon REAL,
+  PRIMARY KEY (plan_id, option_key, seq)
+);
+
+CREATE TABLE companion_options (
+  plan_id TEXT NOT NULL,
+  option_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (plan_id, option_key)
 );
 
 CREATE TABLE comparison_rules (
@@ -251,12 +277,34 @@ CREATE TABLE day_landmarks (
   PRIMARY KEY (plan_id, destination, day_number, sort_order)
 );
 
+CREATE TABLE day_route_segment_via (
+  plan_id TEXT NOT NULL, destination TEXT NOT NULL,
+  day_number INTEGER NOT NULL, sort_order INTEGER NOT NULL,
+  via_order INTEGER NOT NULL,
+  lat REAL NOT NULL, lon REAL NOT NULL,
+  PRIMARY KEY (plan_id, destination, day_number, sort_order, via_order)
+);
+
 CREATE TABLE day_route_segments (
   plan_id TEXT NOT NULL, destination TEXT NOT NULL,
   day_number INTEGER NOT NULL, sort_order INTEGER NOT NULL,
   from_place TEXT NOT NULL, to_place TEXT NOT NULL,
-  mode TEXT NOT NULL, duration_min INTEGER, notes TEXT, start_time TEXT, source TEXT NOT NULL DEFAULT 'confirmed',
+  mode TEXT NOT NULL, duration_min INTEGER, notes TEXT, start_time TEXT, source TEXT NOT NULL DEFAULT 'confirmed', record_status TEXT, record_note TEXT,
   PRIMARY KEY (plan_id, destination, day_number, sort_order)
+);
+
+CREATE TABLE "day_weather_sessions" (
+  plan_id TEXT NOT NULL,
+  destination TEXT NOT NULL,
+  day_number INTEGER NOT NULL,
+  session TEXT NOT NULL,
+  weather_code INTEGER NOT NULL,
+  precip_mm REAL NOT NULL,
+  precip_max_mm_h REAL NOT NULL,
+  precip_prob_max INTEGER,
+  source TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  PRIMARY KEY (plan_id, destination, day_number, session)
 );
 
 CREATE TABLE "days" (
@@ -461,7 +509,7 @@ CREATE TABLE domestic_accommodations (
   breakfast_included INTEGER NOT NULL CHECK(breakfast_included IN (0,1)),
   source TEXT,
   updated_at DATETIME NOT NULL DEFAULT (datetime('now'))
-, image_url TEXT, booking_url TEXT, link_url TEXT, room_size_sqm INTEGER, price_source TEXT, price_checked_at DATETIME, free_cancel_until TEXT, rooms_left INTEGER, has_bathtub INTEGER, ranking INTEGER, notes TEXT, latitude REAL, longitude REAL);
+, image_url TEXT, booking_url TEXT, link_url TEXT, room_size_sqm INTEGER, price_source TEXT, price_checked_at DATETIME, free_cancel_until TEXT, rooms_left INTEGER, has_bathtub INTEGER, ranking INTEGER, notes TEXT, latitude REAL, longitude REAL, price_basis TEXT);
 
 CREATE TABLE event_log_dest_processes (
   plan_id TEXT NOT NULL, destination TEXT NOT NULL, process_id TEXT NOT NULL,
@@ -570,7 +618,7 @@ CREATE TABLE hotels (
   name TEXT,
   check_in TEXT,
   notes TEXT,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, name_zh TEXT, voucher_url TEXT,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, name_zh TEXT, voucher_url TEXT, address TEXT, phone TEXT,
   PRIMARY KEY (plan_id, destination)
 );
 
@@ -612,6 +660,56 @@ CREATE TABLE map_legend_stops (
   lat REAL NOT NULL,
   lon REAL NOT NULL, day_number INTEGER, pin_no INTEGER, color TEXT,
   PRIMARY KEY (plan_id, map_key, seq)
+);
+
+CREATE TABLE note_events (
+  event_id TEXT PRIMARY KEY,
+  note_id TEXT,
+  action TEXT,
+  actor TEXT,
+  detail TEXT,
+  at TEXT
+);
+
+CREATE TABLE note_images (
+  note_id TEXT,
+  image_id TEXT,
+  sort_order INTEGER,
+  r2_key TEXT,
+  content_type TEXT,
+  size_bytes INTEGER,
+  caption TEXT,
+  created_at TEXT,
+  created_by TEXT,
+  PRIMARY KEY (note_id, image_id)
+);
+
+CREATE TABLE note_share_tokens (
+  token TEXT PRIMARY KEY,
+  note_id TEXT,
+  status TEXT DEFAULT 'active',
+  created_at TEXT,
+  created_by TEXT,
+  deactivated_at TEXT,
+  deactivated_by TEXT
+);
+
+CREATE TABLE notes (
+  id TEXT PRIMARY KEY,
+  attached_plan_id TEXT,
+  attached_destination TEXT,
+  attached_day_number INTEGER,
+  title TEXT,
+  body TEXT,
+  purpose TEXT,
+  place_name TEXT,
+  taken_on TEXT,
+  created_at TEXT,
+  created_by TEXT,
+  updated_at TEXT,
+  updated_by TEXT,
+  deleted_at TEXT,
+  deleted_by TEXT
 );
 
 CREATE TABLE "offers" (id TEXT NOT NULL, source_id TEXT NOT NULL, type TEXT CHECK(type IN ('package', 'flight', 'hotel')), name TEXT, price_per_person INTEGER, currency TEXT DEFAULT 'TWD', region TEXT, destination TEXT, departure_date TEXT, return_date TEXT, nights INTEGER, availability TEXT CHECK(availability IN ('available', 'sold_out', 'limited')), hotel_name TEXT, hotel_area TEXT, airline TEXT, flight_outbound TEXT, flight_return TEXT, includes TEXT, scraped_at DATETIME NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, source_file TEXT, capture_id TEXT, produced_by_job_id TEXT, produced_by_attempt_id TEXT, parser_method TEXT CHECK (parser_method IS NULL OR parser_method IN ('agent_parse', 'regex')), capture_checksum TEXT, parser_rule_checksum TEXT, normalizer_version TEXT, offer_key TEXT, dedup_key TEXT, last_seen_at TEXT, PRIMARY KEY (id, scraped_at));
@@ -817,6 +915,28 @@ CREATE TABLE plan_destinations (
   PRIMARY KEY (plan_id, slug)
 );
 
+CREATE TABLE plan_document_days (
+  plan_id TEXT NOT NULL,
+  doc_key TEXT NOT NULL,
+  day_number INTEGER NOT NULL,
+  PRIMARY KEY (plan_id, doc_key, day_number)
+);
+
+CREATE TABLE plan_documents (
+  plan_id TEXT NOT NULL,
+  doc_key TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('flight_eticket','hotel_voucher','tour_voucher','rail_ticket')),
+  label TEXT NOT NULL,
+  label_zh TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  r2_key TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (plan_id, doc_key)
+);
+
 CREATE TABLE plan_event_data (
     plan_id TEXT NOT NULL, scope TEXT NOT NULL, destination TEXT NOT NULL DEFAULT '',
     process_id TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL,
@@ -850,7 +970,7 @@ CREATE TABLE plan_fit_offers (
   destination TEXT NOT NULL,
   offer_id TEXT NOT NULL,
   sort_order INTEGER NOT NULL DEFAULT 0,
-  updated_at TEXT,
+  updated_at TEXT, booked INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (plan_id, destination, offer_id)
 );
 
@@ -1085,7 +1205,7 @@ CREATE TABLE session_meals (
   plan_id TEXT NOT NULL, destination TEXT NOT NULL,
   day_number INTEGER NOT NULL, session_type TEXT NOT NULL,
   sort_order INTEGER NOT NULL, meal TEXT NOT NULL,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, source TEXT NOT NULL DEFAULT 'confirmed',
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, source TEXT NOT NULL DEFAULT 'confirmed', record_status TEXT, record_note TEXT,
   PRIMARY KEY (plan_id, destination, day_number, session_type, sort_order)
 );
 
@@ -1246,7 +1366,7 @@ CREATE TABLE "timesofday" (
     time_range_end TEXT,
     focus_zh TEXT,
     transit_notes_zh TEXT,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, record_summary_zh TEXT,
     PRIMARY KEY (plan_id, destination, day_number, session_type)
   );
 
@@ -1292,6 +1412,14 @@ CREATE TABLE transportation_extras (
   PRIMARY KEY (plan_id, destination)
 );
 
+CREATE TABLE weather_providers (
+  provider_id TEXT PRIMARY KEY,
+  name_zh TEXT,
+  name_en TEXT,
+  attribution_url TEXT,
+  license TEXT
+, license_url TEXT);
+
 -- ---------------------------------------------------------------------------
 -- INDEXES
 -- ---------------------------------------------------------------------------
@@ -1318,6 +1446,7 @@ CREATE INDEX idx_offers_source ON offers (source_id);
 CREATE UNIQUE INDEX idx_operation_runs_idempotency ON operation_runs(plan_id, idempotency_key);
 CREATE INDEX idx_operation_runs_plan ON operation_runs(plan_id, started_at DESC);
 CREATE UNIQUE INDEX idx_plan_fit_notes_one_pick ON plan_fit_notes (plan_id, destination) WHERE recommended = 1;
+CREATE UNIQUE INDEX idx_plan_fit_offers_one_booked ON plan_fit_offers (plan_id, destination) WHERE booked = 1;
 CREATE INDEX idx_plan_share_tokens_plan_status_created ON plan_share_tokens (plan_id, status, created_at DESC);
 CREATE INDEX idx_s0_cand_run ON shaping_candidates(run_id, rank);
 CREATE INDEX idx_s0_shaping_run ON shaping_rules(run_id, aspect, role);

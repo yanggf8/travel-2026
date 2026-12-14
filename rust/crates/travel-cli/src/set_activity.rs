@@ -228,6 +228,12 @@ pub async fn run_title(
     // copy-pasteable re-link command. An idempotent re-run (same title) — or a
     // row with no poi_id — clears nothing and is silent (prior behavior).
     let title_changed = parsed.new_title != previous_title;
+    // Shared with `update-activity --title`: a row that already carries a trip
+    // record keeps its title (the record would otherwise describe another place).
+    if title_changed {
+        travel_db::repo::records::ensure_title_editable(&conn, &plan_id, &destination, &activity_id)
+            .await?;
+    }
     let stale_poi: Option<String> = previous_poi_id
         .filter(|p| !p.is_empty())
         .filter(|_| title_changed);
@@ -241,6 +247,7 @@ pub async fn run_title(
         &activity_id,
         &parsed.new_title,
         stale_poi.is_some(),
+        title_changed,
         &now_db_datetime(),
     )
     .await?;
@@ -292,8 +299,8 @@ pub async fn run_title(
     // can restore it if the place is actually unchanged.
     if let Some(old_poi) = stale_poi {
         println!(
-            "note: cleared poi_id (was '{old_poi}') because the title changed — the POI link is no longer verified. If this is the same place, re-link with: travel set-activity-poi {} {} {old_poi}",
-            parsed.day, parsed.session
+            "note: cleared poi_id (was '{old_poi}') because the title changed — the POI link is no longer verified. If this is the same place, re-link with: {}",
+            relink_hint(parsed.day, &parsed.session, &old_poi, &parsed.new_title, &plan_id, &destination)
         );
     }
     Ok(())
@@ -448,7 +455,7 @@ fn render_optional_bool(b: Option<bool>) -> String {
 // DB helpers
 // ─────────────────────────────────────────────────────────────────
 
-async fn read_destination(
+pub(crate) async fn read_destination(
     conn: &Connection,
     plan_id: &str,
     dest_opt: &Option<String>,
@@ -703,7 +710,7 @@ async fn update_field(
     .await
 }
 
-async fn touch_day(
+pub(crate) async fn touch_day(
     conn: &Connection,
     plan_id: &str,
     destination: &str,
@@ -796,7 +803,7 @@ async fn execute_event(
     Ok(())
 }
 
-async fn read_version(conn: &Connection, plan_id: &str) -> Result<i64, String> {
+pub(crate) async fn read_version(conn: &Connection, plan_id: &str) -> Result<i64, String> {
     let mut rows = conn
         .query(
             "SELECT version FROM plans WHERE plan_id = ?1",
@@ -957,7 +964,7 @@ fn now_rfc3339() -> String {
     )
 }
 
-fn now_db_datetime() -> String {
+pub(crate) fn now_db_datetime() -> String {
     let (year, month, day, hour, min, sec, _) = now_civil();
     format!(
         "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}"
@@ -1038,6 +1045,10 @@ struct ActivityAdd {
     /// appending at the end of the session.
     after: Option<String>,
     recommended: bool,
+    requested_by: Option<String>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    geo_source: Option<String>,
 }
 
 // ── delete-activity / remove-activity ──────────────────────────────
@@ -1046,6 +1057,525 @@ struct ActivityAdd {
 // session) by id OR case-insensitive title substring, then DELETE the
 // row (mirrors the `remove_activity` dispatch) and emit an
 // `activity_removed` plan_event.
+/// `set-activity-notes <day> <session> <id|title> --notes "<t>" | --clear [--dest slug]`
+/// — change one activity's notes IN PLACE (id, poi_id and every other column
+/// untouched). Unique text/id match (ambiguous → Err listing candidates);
+/// works on variant days too (editing alternatives is normal planning).
+/// The edit that used to force delete-and-recreate, churning activity ids.
+pub async fn run_set_notes(args: &[String], plan_id: String) -> Result<(), String> {
+    const USAGE: &str =
+        "travel set-activity-notes <day> <session> <id|title> --notes \"<text>\" | --clear [--dest <slug>]";
+    let mut dest: Option<String> = None;
+    let mut notes: Option<String> = None;
+    let mut clear = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "--dest" => {
+                dest = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing value for --dest".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--notes" => {
+                notes = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing value for --notes".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--clear" => {
+                clear = true;
+                i += 1;
+            }
+            f if crate::plan_resolver::is_resolver_flag(f) => i += 2,
+            other if other.starts_with("--") => {
+                return Err(format!("unknown argument: {other}. Usage:\n{USAGE}"));
+            }
+            _ => {
+                positional.push(a.clone());
+                i += 1;
+            }
+        }
+    }
+    if positional.len() != 3 {
+        return Err(format!("Usage:\n{USAGE}"));
+    }
+    let day = positional[0]
+        .parse::<i64>()
+        .map_err(|_| format!("<day> must be a positive integer. Usage:\n{USAGE}"))?;
+    if day < 1 {
+        return Err(format!("<day> must be a positive integer. Usage:\n{USAGE}"));
+    }
+    let session = positional[1].clone();
+    if !["morning", "noon", "afternoon", "evening"].contains(&session.as_str()) {
+        return Err("<session> must be one of: morning|noon|afternoon|evening".to_string());
+    }
+    if notes.is_none() && !clear {
+        return Err(format!("pass --notes \"<text>\" or --clear. Usage:\n{USAGE}"));
+    }
+    if notes.is_some() && clear {
+        return Err(format!("--notes and --clear are mutually exclusive. Usage:\n{USAGE}"));
+    }
+    let key = positional[2].clone();
+    let value = if clear { None } else { notes.clone() };
+
+    let conn = crate::db::connect_write().await?;
+    let destination = read_destination(&conn, &plan_id, &dest).await?;
+    let activity_id = travel_db::repo::records::match_activity_unique(
+        &conn, &plan_id, &destination, day, &session, &key,
+    )
+    .await?;
+
+    println!(
+        "\n📝 Setting activity notes: D{day}/{session} {key} → {}",
+        if clear { "(clear)".to_string() } else { value.clone().unwrap_or_default() }
+    );
+
+    let outcome = async {
+        crate::cascade::common::begin_immediate(&conn, "set-activity-notes").await?;
+        let version_before = read_version(&conn, &plan_id).await?;
+        itinerary::update_activity_field(
+            &conn,
+            &plan_id,
+            &destination,
+            day,
+            &session,
+            &activity_id,
+            "notes",
+            value.clone(),
+            &now_db_datetime(),
+        )
+        .await?;
+        touch_day(&conn, &plan_id, &destination, day).await?;
+        crate::record::emit_record_event(
+            &conn,
+            &plan_id,
+            &destination,
+            "activity_notes_set",
+            &[
+                ("activity_id", activity_id.clone()),
+                ("day_number", day.to_string()),
+                ("session", session.clone()),
+                (
+                    "notes",
+                    value.clone().unwrap_or_else(|| "undefined".to_string()),
+                ),
+            ],
+            version_before,
+            "set-activity-notes",
+            &format!("D{day}/{session} {activity_id} notes set"),
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    crate::cascade::common::finish_tx(&conn, "set-activity-notes", outcome).await?;
+    println!("✅ Notes updated (id preserved: {activity_id})");
+    Ok(())
+}
+
+// ── update-activity ────────────────────────────────────────────────
+pub(crate) const UPDATE_USAGE: &str = "travel update-activity <day> <session> <id|title> \
+[--title <t>] [--area <t>] [--station <t>] [--duration <min>] [--start HH:MM] [--end HH:MM] \
+[--fixed true|false] [--priority must|want|optional] [--notes <t> | --append-notes <t>] \
+[--requested-by <name>] \
+[--clear area,station,duration,start,end,notes,requested_by] [--dest <slug>]\n  \
+(--notes REPLACES the whole note; --append-notes adds a line without overwriting)\n  \
+(edit one activity in place by unique id/title match; only the given fields change, id/poi_id/\
+booking/record untouched; same values = no change, no version bump — audited)";
+
+#[derive(Debug)]
+struct ActivityUpdate {
+    day: i64,
+    session: String,
+    key: String,
+    patch: itinerary::ActivityPatch,
+    dest: Option<String>,
+}
+
+fn nonempty(flag: &str, v: String) -> Result<String, String> {
+    if v.trim().is_empty() {
+        return Err(format!(
+            "{flag} cannot be empty (use --clear to unset a nullable field)"
+        ));
+    }
+    Ok(v)
+}
+
+/// `--requested-by` / add-activity `--requested-by`: who asked for this stop. 1-16
+/// characters after trimming (Unicode chars, not bytes); no newline, `http`, `<`, `>`.
+/// Too long FAILS — never truncated (a clipped name publishes a name nobody gave).
+pub(crate) fn validate_requested_by(v: &str) -> Result<String, String> {
+    let t = v.trim();
+    let n = t.chars().count();
+    if n == 0 {
+        return Err("--requested-by cannot be empty (use --clear requested_by to unset)".to_string());
+    }
+    if n > 16 {
+        return Err(format!(
+            "--requested-by must be 1-16 characters (got {n}); use a short name, not a sentence"
+        ));
+    }
+    if t.contains('\n') || t.contains('\r') || t.contains('<') || t.contains('>') || t.to_lowercase().contains("http") {
+        return Err("--requested-by must be a plain name (no newline, '<', '>' or URL)".to_string());
+    }
+    Ok(t.to_string())
+}
+
+fn parse_update(args: &[String]) -> Result<ActivityUpdate, String> {
+    let mut patch = itinerary::ActivityPatch::default();
+    let mut dest: Option<String> = None;
+    let mut clear: Vec<String> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "--dest" => {
+                dest = Some(arg_value(args, i, "--dest")?);
+                i += 2;
+            }
+            "--title" => {
+                patch.title = Some(nonempty("--title", arg_value(args, i, "--title")?)?);
+                i += 2;
+            }
+            "--area" => {
+                patch.area = Some(Some(nonempty("--area", arg_value(args, i, "--area")?)?));
+                i += 2;
+            }
+            "--station" => {
+                patch.nearest_station =
+                    Some(Some(nonempty("--station", arg_value(args, i, "--station")?)?));
+                i += 2;
+            }
+            "--duration" => {
+                let v = arg_value(args, i, "--duration")?;
+                let n = v
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| "--duration must be a positive integer (minutes)".to_string())?;
+                patch.duration_min = Some(Some(n));
+                i += 2;
+            }
+            "--start" => {
+                let v = arg_value(args, i, "--start")?;
+                crate::checks::validate_time_flag("--start", &v)?;
+                patch.start_time = Some(Some(v));
+                i += 2;
+            }
+            "--end" => {
+                let v = arg_value(args, i, "--end")?;
+                crate::checks::validate_time_flag("--end", &v)?;
+                patch.end_time = Some(Some(v));
+                i += 2;
+            }
+            "--fixed" => {
+                patch.is_fixed_time = Some(parse_bool(&arg_value(args, i, "--fixed")?)?);
+                i += 2;
+            }
+            "--priority" => {
+                let v = arg_value(args, i, "--priority")?;
+                if !["must", "want", "optional"].contains(&v.as_str()) {
+                    return Err(format!("Invalid --priority: {v} (use must|want|optional)"));
+                }
+                patch.priority = Some(v);
+                i += 2;
+            }
+            "--notes" => {
+                patch.notes = Some(Some(nonempty("--notes", arg_value(args, i, "--notes")?)?));
+                i += 2;
+            }
+            "--append-notes" => {
+                patch.append_notes =
+                    Some(nonempty("--append-notes", arg_value(args, i, "--append-notes")?)?);
+                i += 2;
+            }
+            "--requested-by" => {
+                patch.requested_by = Some(Some(validate_requested_by(&arg_value(
+                    args,
+                    i,
+                    "--requested-by",
+                )?)?));
+                i += 2;
+            }
+            "--clear" => {
+                let v = arg_value(args, i, "--clear")?;
+                for f in v.split(',') {
+                    clear.push(f.trim().to_string());
+                }
+                i += 2;
+            }
+            f if crate::plan_resolver::is_resolver_flag(f) => i += 2,
+            other if other.starts_with("--") => {
+                return Err(format!("unknown argument: {other}. Usage:\n{UPDATE_USAGE}"));
+            }
+            _ => {
+                positional.push(a.clone());
+                i += 1;
+            }
+        }
+    }
+    if positional.len() != 3 {
+        return Err(format!("Usage:\n{UPDATE_USAGE}"));
+    }
+    if patch.append_notes.is_some() && patch.notes.is_some() {
+        return Err("--append-notes and --notes conflict (replace vs append) — pass one".to_string());
+    }
+    let mut seen: Vec<&String> = Vec::new();
+    for f in &clear {
+        if seen.contains(&f) {
+            continue; // `--clear start,start` is one clear, not a conflict
+        }
+        seen.push(f);
+        // Only nullable columns can be cleared; a value flag for the same field conflicts.
+        let (given, slot) = match f.as_str() {
+            "area" => (patch.area.is_some(), &mut patch.area),
+            "station" => (patch.nearest_station.is_some(), &mut patch.nearest_station),
+            "start" => (patch.start_time.is_some(), &mut patch.start_time),
+            "end" => (patch.end_time.is_some(), &mut patch.end_time),
+            "notes" => {
+                if patch.append_notes.is_some() {
+                    return Err("--append-notes and --clear notes conflict".to_string());
+                }
+                (patch.notes.is_some(), &mut patch.notes)
+            }
+            "requested_by" => (patch.requested_by.is_some(), &mut patch.requested_by),
+            "duration" => {
+                if patch.duration_min.is_some() {
+                    return Err("--duration and --clear duration conflict".to_string());
+                }
+                patch.duration_min = Some(None);
+                continue;
+            }
+            other => {
+                return Err(format!(
+                    "--clear accepts only area,station,duration,start,end,notes,requested_by (got \"{other}\"; \
+                     title/priority/fixed cannot be NULL)"
+                ));
+            }
+        };
+        if given {
+            return Err(format!("--{f} and --clear {f} conflict"));
+        }
+        *slot = Some(None);
+    }
+    if patch.is_empty() {
+        return Err(format!(
+            "pass at least one field flag or --clear. Usage:\n{UPDATE_USAGE}"
+        ));
+    }
+    let day = positional[0]
+        .parse::<i64>()
+        .ok()
+        .filter(|d| *d >= 1)
+        .ok_or_else(|| format!("<day> must be a positive integer. Usage:\n{UPDATE_USAGE}"))?;
+    let session = positional[1].clone();
+    if !["morning", "noon", "afternoon", "evening"].contains(&session.as_str()) {
+        return Err("<session> must be one of: morning|noon|afternoon|evening".to_string());
+    }
+    Ok(ActivityUpdate {
+        day,
+        session,
+        key: positional[2].clone(),
+        patch,
+        dest,
+    })
+}
+
+/// Validation of the MERGED row (what the DB would hold after the patch). Only what the
+/// user touched is judged: a given title must be map-URL-clean, and when either time
+/// endpoint was given the pair must be valid HH:MM with `start <= end` — a dirty stored
+/// value on the other side fails loud instead of being skipped.
+fn check_merged_activity(
+    patch: &itinerary::ActivityPatch,
+    row: &itinerary::ActivityRow,
+) -> Result<(), String> {
+    if patch.title.is_some() {
+        crate::checks::check_title_map_url(&row.title)?;
+    }
+    let touched = matches!(patch.start_time, Some(Some(_))) || matches!(patch.end_time, Some(Some(_)));
+    if touched {
+        if let (Some(st), Some(en)) = (&row.start_time, &row.end_time) {
+            crate::checks::validate_time_flag("start_time (stored)", st)?;
+            crate::checks::validate_time_flag("end_time (stored)", en)?;
+            crate::checks::validate_start_le_end("start_time", st, "end_time", en)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy-pasteable re-link command: pins the row with `--match` (the CURRENT title —
+/// several activities may share the session) and names plan + destination.
+fn relink_hint(day: i64, session: &str, poi_id: &str, title: &str, plan_id: &str, dest: &str) -> String {
+    let q = title.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "travel set-activity-poi {day} {session} {poi_id} --match \"{q}\" --plan-id {plan_id} --dest {dest}"
+    )
+}
+
+fn shown(v: &Option<String>) -> String {
+    v.clone().unwrap_or_else(|| "(none)".to_string())
+}
+
+/// `update-activity` — edit one activity IN PLACE (spec 2026-11-19 §1).
+pub async fn run_update(args: &[String], plan_id: String) -> Result<(), String> {
+    let parsed = parse_update(args)?;
+    let conn = crate::db::connect_write().await?;
+    let destination = read_destination(&conn, &plan_id, &parsed.dest).await?;
+    let (day, session) = (parsed.day, parsed.session.clone());
+    let mut activity_id = String::new();
+
+    // Match, read, validate and write all happen INSIDE the write transaction, so a
+    // concurrent move/delete cannot slip between the match and the UPDATE.
+    let outcome = async {
+        crate::cascade::common::begin_immediate(&conn, "update-activity").await?;
+        activity_id = travel_db::repo::records::match_activity_unique(
+            &conn,
+            &plan_id,
+            &destination,
+            day,
+            &session,
+            &parsed.key,
+        )
+        .await?;
+        let before =
+            itinerary::read_activity_row(&conn, &plan_id, &destination, day, &session, &activity_id)
+                .await?
+                .ok_or_else(|| format!("activity {activity_id} not found"))?;
+        let mut after = parsed.patch.apply(&before)?;
+        let title_changed = after.title != before.title;
+        let stale_poi: Option<String> = before
+            .poi_id
+            .clone()
+            .filter(|p| !p.is_empty())
+            .filter(|_| title_changed);
+        if stale_poi.is_some() {
+            after.poi_id = None;
+        }
+        let diff = itinerary::activity_row_diff(&before, &after);
+        // Same values as stored: "No change" comes BEFORE any validation of the row.
+        if diff.is_empty() {
+            return Ok(None);
+        }
+        // Safety net: `--notes` REPLACES. Say so when real prior text is being dropped.
+        let overwrite_warn = match (&parsed.patch.notes, before.notes.as_deref()) {
+            (Some(Some(new)), Some(old))
+                if !old.trim().is_empty() && !new.contains(old.trim()) =>
+            {
+                Some(format!(
+                    "warn: 取代了 {} 字備註；舊內容保留在 plan_event_data from.notes（或改用 --append-notes）",
+                    old.chars().count()
+                ))
+            }
+            _ => None,
+        };
+        // Title edits never clear a pin (spec Q1) — but say so, with the coordinates.
+        let pin_note = if title_changed {
+            itinerary::read_activity_geo(&conn, &plan_id, &destination, day, &session, &activity_id)
+                .await?
+                .map(|g| {
+                    format!(
+                        "note: 活動已有座標 ({},{})，標題改變不會清除；地點若換了請 set-activity-geocode",
+                        g.lat, g.lon
+                    )
+                })
+        } else {
+            None
+        };
+        check_merged_activity(&parsed.patch, &after)?;
+        if title_changed {
+            travel_db::repo::records::ensure_title_editable(
+                &conn,
+                &plan_id,
+                &destination,
+                &activity_id,
+            )
+            .await?;
+        }
+        let version_before = read_version(&conn, &plan_id).await?;
+        itinerary::update_activity_fields(
+            &conn,
+            &plan_id,
+            &destination,
+            day,
+            &session,
+            &activity_id,
+            &after,
+            &now_db_datetime(),
+        )
+        .await?;
+        touch_day(&conn, &plan_id, &destination, day).await?;
+        let changed: Vec<&str> = diff.iter().map(|(c, _, _)| *c).collect();
+        let mut kv: Vec<(String, String)> = vec![
+            ("day_number".into(), day.to_string()),
+            ("session".into(), session.clone()),
+            ("activity_id".into(), activity_id.clone()),
+            ("title".into(), after.title.clone()),
+            ("changed".into(), changed.join(",")),
+        ];
+        let undef = |v: &Option<String>| v.clone().unwrap_or_else(|| "undefined".to_string());
+        for (col, from, to) in &diff {
+            kv.push((format!("from.{col}"), undef(from)));
+            kv.push((format!("to.{col}"), undef(to)));
+        }
+        if parsed.patch.append_notes.is_some() {
+            kv.push(("notes_mode".into(), "append".into()));
+        }
+        let kv_ref: Vec<(&str, String)> = kv.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        crate::record::emit_record_event(
+            &conn,
+            &plan_id,
+            &destination,
+            "activity_updated",
+            &kv_ref,
+            version_before,
+            "update-activity",
+            &format!("D{day}/{session} {activity_id} updated: {}", changed.join(",")),
+        )
+        .await?;
+        Ok(Some((
+            before.title.clone(),
+            after.title.clone(),
+            diff,
+            stale_poi,
+            overwrite_warn,
+            pin_note,
+        )))
+    }
+    .await;
+    let result = crate::cascade::common::finish_tx(&conn, "update-activity", outcome).await?;
+    match result {
+        None => println!("ℹ️ No change (id={activity_id})"),
+        Some((old_title, new_title, diff, stale_poi, overwrite_warn, pin_note)) => {
+            println!("\n📝 Updating activity: D{day}/{session} {old_title}");
+            for (col, from, to) in &diff {
+                println!("   {col}: {} → {}", shown(from), shown(to));
+            }
+            println!("✅ Activity updated (id preserved: {activity_id})");
+            if let Some(w) = overwrite_warn {
+                println!("{w}");
+            }
+            if let Some(n) = pin_note {
+                println!("{n}");
+            }
+            if let Some(old_poi) = stale_poi {
+                println!(
+                    "note: cleared poi_id (was '{old_poi}') because the title changed — the POI link is no longer verified. If this is the same place, re-link with: {}",
+                    relink_hint(day, &session, &old_poi, &new_title, &plan_id, &destination)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn run_delete(args: &[String], plan_id: String) -> Result<(), String> {
     let parsed = parse_delete(args)?;
 
@@ -1138,79 +1668,97 @@ pub async fn run_move(args: &[String], plan_id: String) -> Result<(), String> {
         );
     }
 
-    let activity_id = find_activity(
-        &conn,
-        &plan_id,
-        &destination,
-        from_day,
-        &parsed.from_session,
-        &parsed.activity,
-    )
-    .await?;
-    let title =
-        read_activity_title(&conn, &plan_id, &destination, from_day, &parsed.from_session, &activity_id)
-            .await?;
+    // Match, validate and every write run in ONE transaction: a title matching several
+    // activities FAILS (candidates listed) instead of silently moving the first one,
+    // and a failing event write rolls the re-key back.
+    let outcome = async {
+        crate::cascade::common::begin_immediate(&conn, "move-activity").await?;
+        let activity_id = travel_db::repo::records::match_activity_unique(
+            &conn,
+            &plan_id,
+            &destination,
+            from_day,
+            &parsed.from_session,
+            &parsed.activity,
+        )
+        .await?;
+        let title = read_activity_title(
+            &conn,
+            &plan_id,
+            &destination,
+            from_day,
+            &parsed.from_session,
+            &activity_id,
+        )
+        .await?;
 
-    // Verify the target day/session exists (fail loud, like the set-* writers).
-    require_session_exists(&conn, &plan_id, &destination, to_day, &parsed.to_session).await?;
+        // Verify the target day/session exists (fail loud, like the set-* writers).
+        require_session_exists(&conn, &plan_id, &destination, to_day, &parsed.to_session).await?;
 
-    let new_sort =
-        next_activity_sort_order(&conn, &plan_id, &destination, to_day, &parsed.to_session).await?;
+        let new_sort =
+            next_activity_sort_order(&conn, &plan_id, &destination, to_day, &parsed.to_session)
+                .await?;
+
+        // Re-key the row by id; every other column (poi_id, booking_*, lat/lon,
+        // requested_by, tags via activity_tags keyed on activity_id) is untouched.
+        itinerary::move_activity(
+            &conn,
+            &plan_id,
+            &destination,
+            &activity_id,
+            to_day,
+            &parsed.to_session,
+            new_sort,
+        )
+        .await?;
+
+        touch_day(&conn, &plan_id, &destination, from_day).await?;
+        if to_day != from_day {
+            touch_day(&conn, &plan_id, &destination, to_day).await?;
+        }
+
+        let kv: Vec<(&str, String)> = vec![
+            ("activity_id", activity_id.clone()),
+            ("title", title.clone()),
+            ("from_day", from_day.to_string()),
+            ("from_session", parsed.from_session.clone()),
+            ("to_day", to_day.to_string()),
+            ("to_session", parsed.to_session.clone()),
+        ];
+        // Audit under the TARGET day/session (where the activity now lives).
+        execute_event(
+            &conn,
+            &plan_id,
+            &destination,
+            to_day,
+            &parsed.to_session,
+            &activity_id,
+            "activity_moved",
+            "move-activity",
+            &format!(
+                "D{}/{} → D{}/{}: {}",
+                from_day, parsed.from_session, to_day, parsed.to_session, title
+            ),
+            &kv,
+        )
+        .await?;
+        Ok((activity_id, title))
+    }
+    .await;
+    let (activity_id, title) =
+        crate::cascade::common::finish_tx(&conn, "move-activity", outcome).await?;
 
     println!("\n↔️  Moving activity:");
     println!(
         "   D{} {} → D{} {}: \"{}\"",
         from_day, parsed.from_session, to_day, parsed.to_session, title
     );
-
-    // Re-key the row by id; every other column (poi_id, booking_*, tags via the
-    // separate activity_tags table keyed on activity_id) is preserved untouched.
-    itinerary::move_activity(
-        &conn,
-        &plan_id,
-        &destination,
-        &activity_id,
-        to_day,
-        &parsed.to_session,
-        new_sort,
-    )
-    .await?;
-
-    touch_day(&conn, &plan_id, &destination, from_day).await?;
-    if to_day != from_day {
-        touch_day(&conn, &plan_id, &destination, to_day).await?;
-    }
-
-    let kv: Vec<(&str, String)> = vec![
-        ("activity_id", activity_id.clone()),
-        ("title", title.clone()),
-        ("from_day", from_day.to_string()),
-        ("from_session", parsed.from_session.clone()),
-        ("to_day", to_day.to_string()),
-        ("to_session", parsed.to_session.clone()),
-    ];
-    // Audit under the TARGET day/session (where the activity now lives).
-    execute_event(
-        &conn,
-        &plan_id,
-        &destination,
-        to_day,
-        &parsed.to_session,
-        &activity_id,
-        "activity_moved",
-        "move-activity",
-        &format!(
-            "D{}/{} → D{}/{}: {}",
-            from_day, parsed.from_session, to_day, parsed.to_session, title
-        ),
-        &kv,
-    )
-    .await?;
-
     println!("✅ Activity moved (id preserved: {activity_id})");
+    println!("note: move-activity only appends to the END of the target session; to set a position use reorder-activities");
     Ok(())
 }
 
+#[derive(Debug)]
 struct MoveArgs {
     day: i64,
     from_session: String,
@@ -1513,17 +2061,33 @@ pub async fn run_add(args: &[String], plan_id: String) -> Result<(), String> {
             "confirmed"
         },
         &now_db_datetime(),
+        parsed.requested_by.clone(),
+        match (parsed.lat, parsed.lon) {
+            (Some(lat), Some(lon)) => Some(itinerary::ActivityGeo {
+                lat,
+                lon,
+                source: parsed.geo_source.clone(),
+            }),
+            _ => None,
+        },
     )
     .await?;
     touch_day(&conn, &plan_id, &destination, parsed.day).await?;
 
-    let kv: Vec<(&str, String)> = vec![
+    let mut kv: Vec<(&str, String)> = vec![
         ("day_number", parsed.day.to_string()),
         ("session", parsed.session.clone()),
         ("activity_id", activity_id.clone()),
         ("title", parsed.title.clone()),
         ("sort_order", sort_order.to_string()),
     ];
+    if let Some(r) = &parsed.requested_by {
+        kv.push(("requested_by", r.clone()));
+    }
+    if let (Some(lat), Some(lon)) = (parsed.lat, parsed.lon) {
+        kv.push(("lat", lat.to_string()));
+        kv.push(("lon", lon.to_string()));
+    }
 
     execute_event(
         &conn,
@@ -1626,6 +2190,24 @@ fn parse_add(args: &[String]) -> Result<ActivityAdd, String> {
                 p.recommended = true;
                 i += 1;
             }
+            "--requested-by" => {
+                p.requested_by = Some(validate_requested_by(&arg_value(args, i, "--requested-by")?)?);
+                i += 2;
+            }
+            "--lat" => {
+                let v = arg_value(args, i, "--lat")?;
+                p.lat = Some(v.parse::<f64>().map_err(|_| format!("--lat must be a number (got '{v}')"))?);
+                i += 2;
+            }
+            "--lon" => {
+                let v = arg_value(args, i, "--lon")?;
+                p.lon = Some(v.parse::<f64>().map_err(|_| format!("--lon must be a number (got '{v}')"))?);
+                i += 2;
+            }
+            "--source" => {
+                p.geo_source = Some(nonempty("--source", arg_value(args, i, "--source")?)?);
+                i += 2;
+            }
             f if crate::plan_resolver::is_resolver_flag(f) => {
                 // any plan-selection flag (--plan-id / --plan-path / --travel-date /
                 // --travel-start / --travel-end) is consumed by the resolver; skip flag + value
@@ -1642,7 +2224,7 @@ fn parse_add(args: &[String]) -> Result<ActivityAdd, String> {
     }
     if positional.len() < 3 {
         return Err(
-            "Usage: add-activity <day> <session> <title> [--after <id|title>] [--recommended] [--area ..] [--station ..] [--duration MIN] [--start HH:MM] [--end HH:MM] [--fixed true|false] [--priority must|want|optional] [--notes ..] [--dest <slug>]"
+            "Usage: add-activity <day> <session> <title> [--after <id|title>] [--recommended] [--area ..] [--station ..] [--duration MIN] [--start HH:MM] [--end HH:MM] [--fixed true|false] [--priority must|want|optional] [--notes ..] [--requested-by <name>] [--lat <f> --lon <f> [--source <t>]] [--dest <slug>]"
                 .to_string(),
         );
     }
@@ -1655,6 +2237,19 @@ fn parse_add(args: &[String]) -> Result<ActivityAdd, String> {
     p.session = positional[1].clone();
     if !["morning", "noon", "afternoon", "evening"].contains(&p.session.as_str()) {
         return Err("<session> must be one of: morning|noon|afternoon|evening".to_string());
+    }
+    // Pin coordinates move as a pair and pass the shared validator (range, finite,
+    // not null island); --source alone is meaningless.
+    match (p.lat, p.lon) {
+        (Some(lat), Some(lon)) => {
+            crate::checks::validate_coords(lat, lon)?;
+        }
+        (None, None) => {
+            if p.geo_source.is_some() {
+                return Err("--source needs --lat/--lon".to_string());
+            }
+        }
+        _ => return Err("--lat and --lon must be given together".to_string()),
     }
     // Title is the remaining positionals joined (mirrors set-activity-title).
     p.title = positional[2..].join(" ");
@@ -2105,6 +2700,179 @@ async fn read_booking_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── update-activity parse / merge ──
+    fn upd(v: &[&str]) -> Result<ActivityUpdate, String> {
+        let mut a = vec!["2", "morning", "鼻頭角"];
+        a.extend_from_slice(v);
+        parse_update(&s(&a))
+    }
+
+    #[test]
+    fn requested_by_validation_boundaries() {
+        assert_eq!(validate_requested_by("  Ping ").unwrap(), "Ping");
+        // exactly 16 chars passes (CJK and emoji count as chars, not bytes)
+        let sixteen = "指".repeat(16);
+        assert_eq!(validate_requested_by(&sixteen).unwrap(), sixteen);
+        let emoji16 = "😀".repeat(16);
+        assert!(validate_requested_by(&emoji16).is_ok());
+        // 17 FAILS — never truncated
+        assert!(validate_requested_by(&"指".repeat(17)).unwrap_err().contains("1-16"));
+        assert!(validate_requested_by("   ").unwrap_err().contains("empty"));
+        for bad in ["a\nb", "a<b", "a>b", "see http://x", "HTTPS"] {
+            assert!(validate_requested_by(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_update_append_notes_and_requested_by() {
+        let u = upd(&["--append-notes", "停車 50 元"]).unwrap();
+        assert_eq!(u.patch.append_notes.as_deref(), Some("停車 50 元"));
+        assert!(upd(&["--append-notes", "  "]).is_err());
+        // mutually exclusive with --notes and --clear notes (either order)
+        assert!(upd(&["--append-notes", "a", "--notes", "b"]).unwrap_err().contains("conflict"));
+        assert!(upd(&["--notes", "b", "--append-notes", "a"]).unwrap_err().contains("conflict"));
+        assert!(upd(&["--append-notes", "a", "--clear", "notes"]).unwrap_err().contains("conflict"));
+        // requested_by: set, clear, value+clear conflict, too long
+        let r = upd(&["--requested-by", "Ping"]).unwrap();
+        assert_eq!(r.patch.requested_by, Some(Some("Ping".to_string())));
+        let c = upd(&["--clear", "requested_by"]).unwrap();
+        assert_eq!(c.patch.requested_by, Some(None));
+        assert!(upd(&["--requested-by", "Ping", "--clear", "requested_by"]).unwrap_err().contains("conflict"));
+        assert!(upd(&["--requested-by", &"x".repeat(17)]).is_err());
+    }
+
+    #[test]
+    fn parse_add_new_flags() {
+        let base = ["1", "morning", "川岩"];
+        let add = |extra: &[&str]| {
+            let mut v: Vec<&str> = base.to_vec();
+            v.extend_from_slice(extra);
+            parse_add(&s(&v))
+        };
+        let p = add(&["--requested-by", "Yang", "--lat", "25.1", "--lon", "121.8", "--source", "osm"]).unwrap();
+        assert_eq!(p.requested_by.as_deref(), Some("Yang"));
+        assert_eq!((p.lat, p.lon), (Some(25.1), Some(121.8)));
+        assert_eq!(p.geo_source.as_deref(), Some("osm"));
+        assert!(add(&["--lat", "25.1"]).unwrap_err().contains("together"));
+        assert!(add(&["--lon", "121.8"]).unwrap_err().contains("together"));
+        assert!(add(&["--source", "osm"]).unwrap_err().contains("--lat/--lon"));
+        assert!(add(&["--lat", "0", "--lon", "0"]).unwrap_err().contains("null island"));
+        assert!(add(&["--lat", "95", "--lon", "1"]).unwrap_err().contains("between"));
+        assert!(add(&["--requested-by", &"x".repeat(17)]).is_err());
+    }
+
+    #[test]
+    fn parse_move_still_rejects_position_flags() {
+        // move-activity only appends; position is reorder-activities' job.
+        assert!(parse_move(&s(&["1", "morning", "noon", "x", "--after", "y"])).unwrap_err().contains("unknown argument"));
+        assert!(parse_move(&s(&["1", "morning", "noon", "x", "--first"])).is_err());
+    }
+
+    #[test]
+    fn parse_update_sets_only_given_fields() {
+        let u = upd(&["--duration", "45", "--area", "鼻頭", "--fixed", "true", "--plan-id", "p"]).unwrap();
+        assert_eq!(u.day, 2);
+        assert_eq!(u.key, "鼻頭角");
+        assert_eq!(u.patch.duration_min, Some(Some(45)));
+        assert_eq!(u.patch.area, Some(Some("鼻頭".to_string())));
+        assert_eq!(u.patch.is_fixed_time, Some(true));
+        assert_eq!(u.patch.notes, None);
+        assert_eq!(u.patch.start_time, None);
+        assert_eq!(u.patch.title, None);
+    }
+
+    #[test]
+    fn parse_update_clear_whitelist_and_nulls() {
+        let u = upd(&["--clear", "area, station,duration,start,end,notes"]).unwrap();
+        assert_eq!(u.patch.area, Some(None));
+        assert_eq!(u.patch.nearest_station, Some(None));
+        assert_eq!(u.patch.duration_min, Some(None));
+        assert_eq!(u.patch.start_time, Some(None));
+        assert_eq!(u.patch.end_time, Some(None));
+        assert_eq!(u.patch.notes, Some(None));
+        for bad in ["title", "priority", "fixed", "nonsense"] {
+            let e = upd(&["--clear", bad]).unwrap_err();
+            assert!(e.contains("--clear accepts only"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn parse_update_value_and_clear_same_field_conflict() {
+        assert!(upd(&["--area", "x", "--clear", "area"]).unwrap_err().contains("conflict"));
+        assert!(upd(&["--clear", "start", "--start", "09:00"]).unwrap_err().contains("conflict"));
+        assert!(upd(&["--duration", "5", "--clear", "duration"]).unwrap_err().contains("conflict"));
+    }
+
+    #[test]
+    fn parse_update_requires_a_field_and_valid_values() {
+        assert!(upd(&[]).unwrap_err().contains("at least one"));
+        assert!(upd(&["--duration", "0"]).unwrap_err().contains("positive"));
+        assert!(upd(&["--duration", "-5"]).unwrap_err().contains("positive"));
+        assert!(upd(&["--duration", "abc"]).unwrap_err().contains("positive"));
+        assert!(upd(&["--priority", "critical"]).unwrap_err().contains("must|want|optional"));
+        assert!(upd(&["--start", "9am"]).unwrap_err().contains("HH:MM"));
+        assert!(upd(&["--title", "  "]).unwrap_err().contains("cannot be empty"));
+        assert!(upd(&["--area", ""]).unwrap_err().contains("--clear"));
+        assert!(upd(&["--bogus", "x"]).unwrap_err().contains("unknown argument"));
+        assert!(parse_update(&s(&["0", "morning", "x", "--area", "a"])).is_err());
+        assert!(parse_update(&s(&["1", "dawn", "x", "--area", "a"])).is_err());
+        assert!(parse_update(&s(&["1", "morning", "--area", "a"])).is_err());
+    }
+
+    #[test]
+    fn merged_time_order_uses_stored_value_for_the_missing_side() {
+        let stored = itinerary::ActivityRow {
+            title: "t".into(),
+            area: None,
+            nearest_station: None,
+            duration_min: None,
+            start_time: Some("10:00".into()),
+            end_time: None,
+            is_fixed_time: false,
+            priority: "want".into(),
+            notes: None,
+            poi_id: None,
+            requested_by: None,
+        };
+        // only --end given, earlier than the stored start
+        let p = upd(&["--end", "09:00"]).unwrap().patch;
+        assert!(check_merged_activity(&p, &p.apply(&stored).unwrap()).unwrap_err().contains("after"));
+        let p = upd(&["--end", "10:00"]).unwrap().patch;
+        assert!(check_merged_activity(&p, &p.apply(&stored).unwrap()).is_ok());
+        // clearing start makes any end fine
+        let p = upd(&["--clear", "start", "--end", "09:00"]).unwrap().patch;
+        assert!(check_merged_activity(&p, &p.apply(&stored).unwrap()).is_ok());
+        // a dirty STORED endpoint fails loud when the user touches the other one
+        let mut dirty = stored.clone();
+        dirty.start_time = Some("9am".into());
+        let p = upd(&["--end", "08:00"]).unwrap().patch;
+        assert!(check_merged_activity(&p, &p.apply(&dirty).unwrap()).unwrap_err().contains("not a valid HH:MM"));
+        // ...but an untouched pair is not judged (duration-only edit on dirty data)
+        let p = upd(&["--duration", "5"]).unwrap().patch;
+        assert!(check_merged_activity(&p, &p.apply(&dirty).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn parse_update_clear_duplicates_are_one_clear() {
+        let u = upd(&["--clear", "start,start"]).unwrap();
+        assert_eq!(u.patch.start_time, Some(None));
+        let u = upd(&["--clear", "area", "--clear", "area,notes"]).unwrap();
+        assert_eq!(u.patch.area, Some(None));
+        assert_eq!(u.patch.notes, Some(None));
+        // a real value flag + clear is still a conflict
+        assert!(upd(&["--clear", "start,start", "--start", "09:00"]).unwrap_err().contains("conflict"));
+    }
+
+    #[test]
+    fn relink_hint_is_copy_pasteable() {
+        let h = relink_hint(2, "morning", "poi_x", "鼻頭角 \"北\"", "ne-coast-2026", "ne_coast_2026");
+        assert_eq!(
+            h,
+            "travel set-activity-poi 2 morning poi_x --match \"鼻頭角 \\\"北\\\"\" --plan-id ne-coast-2026 --dest ne_coast_2026"
+        );
+    }
+
 
     // ── HH:MM fail-loud validation (set-activity-time / add-activity) ──
     fn s(v: &[&str]) -> Vec<String> {

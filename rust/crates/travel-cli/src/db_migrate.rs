@@ -105,6 +105,57 @@ async fn table_ddl(conn: &libsql::Connection, name: &str) -> Option<String> {
     row.get::<String>(0).ok()
 }
 
+/// DDL of `day_weather_sessions` (PK only, no CHECK; session keys are validated
+/// in Rust by `travel_db::repo::day_weather_sessions::is_session_key`).
+fn day_weather_sessions_ddl(name: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {name} (\n  plan_id TEXT NOT NULL,\n  destination TEXT NOT NULL,\n  day_number INTEGER NOT NULL,\n  session TEXT NOT NULL,\n  weather_code INTEGER NOT NULL,\n  precip_mm REAL NOT NULL,\n  precip_max_mm_h REAL NOT NULL,\n  precip_prob_max INTEGER,\n  source TEXT NOT NULL,\n  fetched_at TEXT NOT NULL,\n  PRIMARY KEY (plan_id, destination, day_number, session)\n);"
+    )
+}
+
+/// Itinerary-editing schema (spec 2026-11-20): nullable pin columns + requested_by
+/// on `activities`, and the normalized per-segment via table (no JSON). Structure
+/// only — no default, no backfill; values come from CLI commands.
+async fn add_itinerary_edit_schema(conn: &libsql::Connection) {
+    for ddl in [
+        "ALTER TABLE activities ADD COLUMN lat REAL;",
+        "ALTER TABLE activities ADD COLUMN lon REAL;",
+        "ALTER TABLE activities ADD COLUMN geo_source TEXT;",
+        "ALTER TABLE activities ADD COLUMN requested_by TEXT;",
+    ] {
+        add_column(conn, ddl).await;
+    }
+    exec_create(
+        conn,
+        r#"CREATE TABLE IF NOT EXISTS day_route_segment_via (
+  plan_id TEXT NOT NULL, destination TEXT NOT NULL,
+  day_number INTEGER NOT NULL, sort_order INTEGER NOT NULL,
+  via_order INTEGER NOT NULL,
+  lat REAL NOT NULL, lon REAL NOT NULL,
+  PRIMARY KEY (plan_id, destination, day_number, sort_order, via_order)
+)"#,
+    )
+    .await;
+}
+
+/// Trip-record schema (2026-11-16-trip-record-design §4): `record_status` +
+/// `record_note` on the three itinerary row tables, `record_summary_zh` on
+/// timesofday. Idempotent ADD COLUMN (duplicate-column tolerated by
+/// [`add_column`]); run at the end of the migrator's ADD COLUMN section.
+async fn add_record_columns(conn: &libsql::Connection) {
+    for ddl in [
+        "ALTER TABLE activities ADD COLUMN record_status TEXT;",
+        "ALTER TABLE activities ADD COLUMN record_note TEXT;",
+        "ALTER TABLE session_meals ADD COLUMN record_status TEXT;",
+        "ALTER TABLE session_meals ADD COLUMN record_note TEXT;",
+        "ALTER TABLE day_route_segments ADD COLUMN record_status TEXT;",
+        "ALTER TABLE day_route_segments ADD COLUMN record_note TEXT;",
+        "ALTER TABLE timesofday ADD COLUMN record_summary_zh TEXT;",
+    ] {
+        add_column(conn, ddl).await;
+    }
+}
+
 /// Widen `ota_job_params.param_key` CHECK to include `destination` (idempotent table-rebuild).
 async fn migrate_ota_job_params_destination(conn: &libsql::Connection) -> Result<(), String> {
     if !table_exists(conn, "ota_job_params").await {
@@ -425,6 +476,27 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "ALTER TABLE plan_fit_notes ADD COLUMN room_en TEXT NOT NULL DEFAULT '';",
     )
     .await;
+    // Booked-FIT marker: which listed FIT offer was actually booked, for plans
+    // booked through ingest-known (set-flight/set-hotel) with no
+    // plan_offer_selection row. CREATE TABLE below has it on a new database.
+    add_column(
+        &conn,
+        "ALTER TABLE plan_fit_offers ADD COLUMN booked INTEGER NOT NULL DEFAULT 0;",
+    )
+    .await;
+    // At most one booked FIT per plan+destination; `set-fit-offer --booked`
+    // unmarks the previous one first so this index can commit. Fail loud, like
+    // the pick index above: a swallowed error would let two booked FITs land.
+    if let Err(e) = exec(
+        &conn,
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_plan_fit_offers_one_booked ON plan_fit_offers(plan_id, destination) WHERE booked = 1",
+    )
+    .await
+    {
+        if !e.contains("already exists") {
+            return Err(format!("plan_fit_offers booked index: {e}"));
+        }
+    }
 
     // A far-off day trip (e.g. a coach tour 100 km out) is flagged so snapshot-maps
     // keeps it off the sightseeing overview and draws it as its own inset map.
@@ -479,6 +551,35 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     exec_lenient(
         &conn,
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_operation_runs_idempotency ON operation_runs(plan_id, idempotency_key);",
+    )
+    .await;
+
+    exec_create(
+        &conn,
+        r#"CREATE TABLE IF NOT EXISTS plan_documents (
+  plan_id TEXT NOT NULL,
+  doc_key TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('flight_eticket','hotel_voucher','tour_voucher','rail_ticket')),
+  label TEXT NOT NULL,
+  label_zh TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  r2_key TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (plan_id, doc_key)
+);"#,
+    )
+    .await;
+    exec_create(
+        &conn,
+        r#"CREATE TABLE IF NOT EXISTS plan_document_days (
+  plan_id TEXT NOT NULL,
+  doc_key TEXT NOT NULL,
+  day_number INTEGER NOT NULL,
+  PRIMARY KEY (plan_id, doc_key, day_number)
+);"#,
     )
     .await;
 
@@ -639,6 +740,10 @@ pub async fn run(args: &[String]) -> Result<(), String> {
 
     // 14c. voucher_url on hotels (dashboard hotel-section PDF link → /voucher/* R2 route).
     add_column(&conn, "ALTER TABLE hotels ADD COLUMN voucher_url TEXT;").await;
+    // 14c'. address + phone on hotels (`set-hotel --address/--phone`): the dashboard
+    //       常用資訊 card shows them for the arrival card / customs form.
+    add_column(&conn, "ALTER TABLE hotels ADD COLUMN address TEXT;").await;
+    add_column(&conn, "ALTER TABLE hotels ADD COLUMN phone TEXT;").await;
 
     // 14d. poi_id FK on activities — a durable activity→POI link so the dashboard
     //      attaches ticket price + map pin by id, not fragile title equality
@@ -697,6 +802,12 @@ pub async fn run(args: &[String]) -> Result<(), String> {
 
     // Phase 1: full normalization tables (v5.0.0).
     for sql in PHASE1_TABLES {
+        exec_create(&conn, sql).await;
+    }
+
+    // Travel notes (spec 2026-11-15-travel-notes-design.md §7): schema only, no content.
+    // Idempotent CREATE ... IF NOT EXISTS; no CHECK / NOT NULL constraints by design.
+    for sql in NOTES_TABLES {
         exec_create(&conn, sql).await;
     }
 
@@ -1541,6 +1652,18 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     .await;
     exec_lenient(
         &conn,
+        r#"CREATE TABLE IF NOT EXISTS weather_providers (
+  provider_id TEXT PRIMARY KEY,
+  name_zh TEXT,
+  name_en TEXT,
+  attribution_url TEXT,
+  license TEXT
+);"#,
+    )
+    .await;
+    add_column(&conn, "ALTER TABLE weather_providers ADD COLUMN license_url TEXT").await;
+    exec_lenient(
+        &conn,
         r#"CREATE TABLE IF NOT EXISTS destination_transit (
   slug TEXT,
   pair_key TEXT,
@@ -1652,6 +1775,10 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     // researched only from a hotel's own site legitimately has none of them.
     // `price_checked_at` is what keeps the published page honest — a room rate and
     // a "rooms left" count go stale, so the card renders the date they were read.
+    // `price_basis` is the rate's tax basis (incl=含稅及服務費 / excl=未稅結帳另加,
+    // NULL=未確認): Booking totals and Agoda pre-tax rates must not rank side by
+    // side unmarked. Schema only — no default, no backfill (spec 2026-11-19 §3;
+    // values come from update-accommodation --price-basis, validated in Rust).
     for ddl in [
         "ALTER TABLE domestic_accommodations ADD COLUMN room_size_sqm INTEGER;",
         "ALTER TABLE domestic_accommodations ADD COLUMN price_source TEXT;",
@@ -1663,9 +1790,19 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "ALTER TABLE domestic_accommodations ADD COLUMN notes TEXT;",
         "ALTER TABLE domestic_accommodations ADD COLUMN latitude REAL;",
         "ALTER TABLE domestic_accommodations ADD COLUMN longitude REAL;",
+        "ALTER TABLE domestic_accommodations ADD COLUMN price_basis TEXT;",
     ] {
         add_column(&conn, ddl).await;
     }
+    // Trip-record columns (docs/superpowers/specs/2026-11-16-trip-record-design.md §4):
+    // a per-row done/skipped status + one-line note on activities / session_meals /
+    // day_route_segments, and a per-session ZH actual summary on timesofday. All
+    // nullable, no CHECK, no default — the legal values are validated in Rust by
+    // travel_db::repo::records::RecordStatus. Schema only; rows come from the CLI.
+    add_record_columns(&conn).await;
+    // Itinerary-editing schema (spec 2026-11-20 §0 L0): activity pins, requested_by,
+    // per-segment via points. Structure only.
+    add_itinerary_edit_schema(&conn).await;
     // Guest ratings: one row per REVIEW SOURCE, because the scales differ
     // (Booking.com is /10, Google is /5) and averaging them would invent a number.
     // Normalized child table — never a "9.0/10 (266)" string in one column.
@@ -1702,6 +1839,48 @@ pub async fn run(args: &[String]) -> Result<(), String> {
 );"#,
     )
     .await;
+    // Each band's clothing ITEMS to pack (child of clothing_tips, same GLOBAL
+    // family — no plan_id, no audit triad), written ONLY by `travel
+    // set-clothing-tip --item "<zh>|<en>"`, which replaces a band's whole list.
+    // The dashboard's weather overview counts, per item, the main days its band
+    // matched (「要帶的衣物」). Schema only — the items are content, never seeded.
+    exec_create(
+        &conn,
+        r#"CREATE TABLE IF NOT EXISTS clothing_tip_items (
+  tip_id TEXT NOT NULL,
+  sort_order INTEGER NOT NULL,
+  item_zh TEXT NOT NULL,
+  item_en TEXT NOT NULL,
+  PRIMARY KEY (tip_id, sort_order)
+);"#,
+    )
+    .await;
+    // Per-session weather (morning/noon/afternoon/evening) aggregated from
+    // Open-Meteo hourly data by `travel fetch-weather`; plan-keyed (teardown_plan
+    // covers it via plan_id). Schema only — rows are fetched data, never seeded.
+    exec_create(&conn, &day_weather_sessions_ddl("day_weather_sessions")).await;
+    // An early version carried a CHECK on `session` (project rule: no constraints
+    // beyond the PK; the keys are validated in Rust). Rebuild it, keeping rows.
+    if table_ddl(&conn, "day_weather_sessions")
+        .await
+        .is_some_and(|ddl| ddl.to_ascii_uppercase().contains("CHECK"))
+    {
+        exec_lenient(&conn, "DROP TABLE IF EXISTS day_weather_sessions_new").await;
+        exec_lenient(&conn, &day_weather_sessions_ddl("day_weather_sessions_new")).await;
+        exec_lenient(
+            &conn,
+            "INSERT INTO day_weather_sessions_new SELECT plan_id, destination, day_number, session, \
+             weather_code, precip_mm, precip_max_mm_h, precip_prob_max, source, fetched_at \
+             FROM day_weather_sessions",
+        )
+        .await;
+        exec_lenient(&conn, "DROP TABLE day_weather_sessions").await;
+        exec_lenient(
+            &conn,
+            "ALTER TABLE day_weather_sessions_new RENAME TO day_weather_sessions",
+        )
+        .await;
+    }
     // `jiufen` must exist in destination_config so resolve_active_destination (and
     // the slug-keyed accommodation commands) can validate against it — a destination
     // REGISTRATION, not trip content.
@@ -1794,6 +1973,9 @@ const DESTINATIONS: &[DestSeed] = &[
     DestSeed { slug: "osaka_2026", display_name: "Osaka", ref_id: "osaka", timezone: "Asia/Tokyo", currency: "JPY", markets: &["TW", "JP"], primary_airports: &["KIX", "ITM"], language: "ja", origin: "taiwan", lat: 34.6937, lon: 135.5023 },
     DestSeed { slug: "osaka_kyoto_2026", display_name: "Osaka + Kyoto", ref_id: "osaka_kyoto", timezone: "Asia/Tokyo", currency: "JPY", markets: &["TW", "JP"], primary_airports: &["KIX", "ITM"], language: "ja", origin: "taiwan", lat: 34.6937, lon: 135.5023 },
     DestSeed { slug: "kyoto_2026", display_name: "Kyoto", ref_id: "kyoto", timezone: "Asia/Tokyo", currency: "JPY", markets: &["TW", "JP"], primary_airports: &["KIX"], language: "ja", origin: "taiwan", lat: 35.0116, lon: 135.7681 },
+    // Domestic self-drive (Yilan coast Toucheng–Su'ao + New Taipei north coast).
+    // Weather point: Toucheng township centre (Nominatim 2026-11-18).
+    DestSeed { slug: "ne_coast", display_name: "宜蘭・北海岸", ref_id: "ne_coast", timezone: "Asia/Taipei", currency: "TWD", markets: &["TW"], primary_airports: &[], language: "zh-TW", origin: "taiwan", lat: 24.8592, lon: 121.8233 },
 ];
 
 async fn backfill_destination_config(conn: &libsql::Connection) {
@@ -2643,14 +2825,68 @@ const PHASE1_TABLES: &[&str] = &[
 )"#,
     // Which offers the dashboard FIT comparison lists for a plan+destination —
     // curated with `set-fit-offer` (the worker used to hardcode agency/hotel
-    // filters). sort_order is the card order before the price sort.
+    // filters). sort_order is the card order before the price sort. booked=1
+    // marks the FIT that was actually booked (`set-fit-offer --booked`); at most
+    // one per plan+destination (idx_plan_fit_offers_one_booked).
     r#"CREATE TABLE IF NOT EXISTS plan_fit_offers (
   plan_id TEXT NOT NULL,
   destination TEXT NOT NULL,
   offer_id TEXT NOT NULL,
   sort_order INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT,
+  booked INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (plan_id, destination, offer_id)
+)"#,
+];
+
+/// Travel notes family. `attached_plan_id` is deliberately NOT `plan_id`: the dynamic
+/// `plan_id` table scans (copy-plan, db cleanup-deleted, teardown_plan) must not see notes.
+const NOTES_TABLES: &[&str] = &[
+    r#"CREATE TABLE IF NOT EXISTS notes (
+  id TEXT PRIMARY KEY,
+  attached_plan_id TEXT,
+  attached_destination TEXT,
+  attached_day_number INTEGER,
+  title TEXT,
+  body TEXT,
+  purpose TEXT,
+  place_name TEXT,
+  taken_on TEXT,
+  created_at TEXT,
+  created_by TEXT,
+  updated_at TEXT,
+  updated_by TEXT,
+  deleted_at TEXT,
+  deleted_by TEXT
+)"#,
+    r#"CREATE TABLE IF NOT EXISTS note_images (
+  note_id TEXT,
+  image_id TEXT,
+  sort_order INTEGER,
+  r2_key TEXT,
+  content_type TEXT,
+  size_bytes INTEGER,
+  caption TEXT,
+  created_at TEXT,
+  created_by TEXT,
+  PRIMARY KEY (note_id, image_id)
+)"#,
+    r#"CREATE TABLE IF NOT EXISTS note_share_tokens (
+  token TEXT PRIMARY KEY,
+  note_id TEXT,
+  status TEXT DEFAULT 'active',
+  created_at TEXT,
+  created_by TEXT,
+  deactivated_at TEXT,
+  deactivated_by TEXT
+)"#,
+    r#"CREATE TABLE IF NOT EXISTS note_events (
+  event_id TEXT PRIMARY KEY,
+  note_id TEXT,
+  action TEXT,
+  actor TEXT,
+  detail TEXT,
+  at TEXT
 )"#,
 ];
 
@@ -2957,5 +3193,111 @@ mod offers_dedup_backfill_tests {
             count(&conn, "SELECT COUNT(*) FROM offers WHERE dedup_key IS NOT NULL").await,
             stamped
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! In-memory tests for the trip-record schema columns (Task 1 of
+    //! docs/plans/2026-11-16-trip-record.md). Never touches the shared Turso DB.
+
+    use super::*;
+
+    async fn mem_conn() -> libsql::Connection {
+        libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("in-memory db")
+            .connect()
+            .expect("connect")
+    }
+
+    /// Minimal PRE-migration schema of the four record tables, taken from
+    /// scripts/schema.sql — the record columns are deliberately absent.
+    async fn create_record_tables(conn: &libsql::Connection) {
+        for ddl in [
+            "CREATE TABLE activities (id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, \
+             destination TEXT NOT NULL, day_number INTEGER NOT NULL, session_type TEXT NOT NULL, \
+             sort_order INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, area TEXT, notes TEXT, \
+             priority TEXT NOT NULL DEFAULT 'want', \
+             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE TABLE session_meals (plan_id TEXT NOT NULL, destination TEXT NOT NULL, \
+             day_number INTEGER NOT NULL, session_type TEXT NOT NULL, sort_order INTEGER NOT NULL, \
+             meal TEXT NOT NULL, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, \
+             PRIMARY KEY (plan_id, destination, day_number, session_type, sort_order))",
+            "CREATE TABLE day_route_segments (plan_id TEXT NOT NULL, destination TEXT NOT NULL, \
+             day_number INTEGER NOT NULL, sort_order INTEGER NOT NULL, from_place TEXT NOT NULL, \
+             to_place TEXT NOT NULL, mode TEXT NOT NULL, duration_min INTEGER, notes TEXT, \
+             PRIMARY KEY (plan_id, destination, day_number, sort_order))",
+            "CREATE TABLE timesofday (plan_id TEXT NOT NULL, destination TEXT NOT NULL, \
+             day_number INTEGER NOT NULL, session_type TEXT NOT NULL, focus TEXT, focus_zh TEXT, \
+             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, \
+             PRIMARY KEY (plan_id, destination, day_number, session_type))",
+        ] {
+            conn.execute(ddl, ()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn record_columns_added_idempotently() {
+        let conn = mem_conn().await;
+        create_record_tables(&conn).await;
+
+        add_record_columns(&conn).await;
+        // Re-run must not error: duplicate-column is tolerated (idempotent migrate).
+        add_record_columns(&conn).await;
+
+        for (table, col) in [
+            ("activities", "record_status"),
+            ("activities", "record_note"),
+            ("session_meals", "record_status"),
+            ("session_meals", "record_note"),
+            ("day_route_segments", "record_status"),
+            ("day_route_segments", "record_note"),
+            ("timesofday", "record_summary_zh"),
+        ] {
+            assert!(
+                has_column(&conn, table, col).await,
+                "{table}.{col} must exist after add_record_columns"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn itinerary_edit_schema_added_idempotently() {
+        let conn = mem_conn().await;
+        create_record_tables(&conn).await;
+
+        add_itinerary_edit_schema(&conn).await;
+        add_itinerary_edit_schema(&conn).await; // idempotent
+
+        for col in ["lat", "lon", "geo_source", "requested_by"] {
+            assert!(has_column(&conn, "activities", col).await, "activities.{col}");
+        }
+        for col in [
+            "plan_id", "destination", "day_number", "sort_order", "via_order", "lat", "lon",
+        ] {
+            assert!(
+                has_column(&conn, "day_route_segment_via", col).await,
+                "day_route_segment_via.{col}"
+            );
+        }
+        let ins = |vo: i64| {
+            format!("INSERT INTO day_route_segment_via VALUES ('p','d',1,1,{vo},25.0,121.0)")
+        };
+        conn.execute(&ins(0), ()).await.unwrap();
+        conn.execute(&ins(1), ()).await.unwrap();
+        assert!(conn.execute(&ins(1), ()).await.is_err(), "PK must reject duplicate via_order");
+        assert!(conn
+            .execute("INSERT INTO day_route_segment_via VALUES ('p','d',1,1,9,NULL,121.0)", ())
+            .await
+            .is_err());
+        conn.execute(
+            "INSERT INTO activities (id,plan_id,destination,day_number,session_type,title) \
+             VALUES ('a','p','d',1,'morning','t')",
+            (),
+        )
+        .await
+        .unwrap();
     }
 }

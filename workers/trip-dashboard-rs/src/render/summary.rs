@@ -11,7 +11,7 @@ use crate::model::Plan;
 use crate::turso::Row;
 
 /// Read a Turso row field as an owned String (scalars come back as JSON strings).
-fn rs(row: &Row, k: &str) -> String {
+pub(crate) fn rs(row: &Row, k: &str) -> String {
     row.get(k)
         .and_then(|v| v.as_str())
         .unwrap_or("")
@@ -175,6 +175,42 @@ fn fit_badge_html(
     }
 }
 
+/// The booked hotel's display name: `name_zh` on the ZH page when present,
+/// else `name`. Shared by the Hotel block and the marker-booked FIT card.
+pub(crate) fn hotel_display_name(hotel: &Row, lang: &str) -> String {
+    let name_zh = rs(hotel, "name_zh");
+    if lang == "zh" && !name_zh.is_empty() {
+        name_zh
+    } else {
+        rs(hotel, "name")
+    }
+}
+
+/// The plan's booked flight legs on one line, for the marker-booked FIT card:
+/// per leg `date number airline DEP→ARR`, legs joined with " · ". Same
+/// flight_legs rows the Flights block renders; empty when none are booked.
+fn booked_flights_text(plan: &Plan) -> String {
+    plan.flights
+        .iter()
+        .map(|f| {
+            let (dep, arr) = (rs(f, "departure_code"), rs(f, "arrival_code"));
+            let route = if dep.is_empty() || arr.is_empty() {
+                String::new()
+            } else {
+                format!("{dep}→{arr}")
+            };
+            join_parts(&[
+                rs(f, "flight_date"),
+                rs(f, "flight_number"),
+                rs(f, "airline"),
+                route,
+            ])
+        })
+        .filter(|leg| !leg.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// Wrap flight display text in a Google search link (opens new tab). Port of the
 /// TS worker's `flightLink` (render.ts:979-982): the search query is the
 /// PERCENT-ENCODED flight number ONLY (`number.trim()`), never the airline. With
@@ -278,12 +314,21 @@ fn ratings_row(ratings: &[crate::model::CandidateRating], lang: &str) -> String 
     h
 }
 
-/// "Booking.com 房價 · 2026-09-04 查 · 剩 1 間 · 9/28 前免費取消".
+/// "Booking.com 房價 · 含稅 · 2026-09-04 查 · 剩 1 間 · 9/28 前免費取消".
 /// Every part is optional; an empty result renders nothing.
 fn price_note(c: &crate::model::DomesticCandidate, lang: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !c.price_source.is_empty() {
         parts.push(tf("priceSourceRate", lang, &[("source", &c.price_source)]));
+    }
+    // Tax basis rides with the source (Booking 含稅 vs Agoda 未稅 must not sit
+    // side by side unmarked). Only the two legal values render; NULL and dirty
+    // values are unknown — no chip (validate data tracks the gap, the card
+    // stays quiet rather than publishing a guess).
+    match c.price_basis.as_str() {
+        "incl" => parts.push(t("priceBasisIncl", lang).to_string()),
+        "excl" => parts.push(t("priceBasisExcl", lang).to_string()),
+        _ => {}
     }
     // Stock is a SNAPSHOT, so it hangs off the check date instead of standing on its
     // own — "1 left" on its own reads as a live OTA counter.
@@ -323,7 +368,8 @@ fn date_only(s: &str) -> &str {
 }
 
 /// Per-candidate location minimap: ArcGIS World Street Map static export,
-/// CENTERED on the trip's 旅遊地 (the itinerary's hub cluster, e.g. 九份) with
+/// CENTERED on the trip's 旅遊地 (the legend stop nearest the destination
+/// center, e.g. 九份; neighbor count only when there is no center) with
 /// the hub→stay distance spanning a THIRD of the frame (span = 3× the stay's
 /// dominant-axis offset; was 4×/quarter line — user request 2026-09-28: 二點
 /// 距離可以佔 1/3, a slightly tighter, larger-reading crop) so every card reads
@@ -342,6 +388,7 @@ fn candidate_minimap(
     lat: f64,
     lon: f64,
     stops: &[crate::model::PoiStop],
+    dest_center: Option<(f64, f64)>,
     lang: &str,
 ) -> String {
     // ---- frame: either destination-centered quarter geometry (v3) or, with
@@ -368,7 +415,7 @@ fn candidate_minimap(
             None,
         )
         } else {
-            let hub = &stops[hub_stop(stops)];
+            let hub = &stops[hub_stop(stops, dest_center)];
             let (c_lat, c_lon) = (hub.lat, hub.lon);
             let aspect = 1.5 / c_lat.to_radians().cos();
             // Span so the hub→stay offset lands at 1/3 of the frame along its
@@ -493,22 +540,12 @@ fn candidate_minimap(
 /// 「10/12（一）1 晚」 / "Mon 10/12 · 1 night". Empty when the plan has no
 /// dates yet (nothing to state).
 fn criteria_dates(plan: &crate::model::Plan, lang: &str) -> String {
-    let parse = |d: &str| -> Option<(i64, i64, i64)> {
-        let mut it = d.split('-');
-        let y = it.next()?.parse().ok()?;
-        let m = it.next()?.parse().ok()?;
-        let day = it.next()?.parse().ok()?;
-        Some((y, m, day))
-    };
-    let Some((y, m, day)) = parse(&plan.start_date) else {
+    let Some((y, m, day)) = parse_ymd(&plan.start_date) else {
         return String::new();
     };
-    // days since the Unix epoch (Hinnant's civil_from_days inverse) → weekday;
-    // 1970-01-01 was a Thursday, so (days + 4) mod 7 indexes 0=Sunday.
     let days = civil_days(y, m, day);
-    let wd_idx = (days + 4).rem_euclid(7);
-    let wd = t(&format!("weekday{wd_idx}"), lang);
-    let nights = parse(&plan.end_date)
+    let wd = weekday_name(days, lang);
+    let nights = parse_ymd(&plan.end_date)
         .map(|(ey, em, ed)| civil_days(ey, em, ed) - days)
         .filter(|n| *n > 0);
     let key = match nights {
@@ -528,8 +565,36 @@ fn criteria_dates(plan: &crate::model::Plan, lang: &str) -> String {
     )
 }
 
+/// A `YYYY-MM-DD` date as (year, month, day); None when it does not parse.
+pub(crate) fn parse_ymd(d: &str) -> Option<(i64, i64, i64)> {
+    let mut it = d.split('-');
+    let y = it.next()?.parse().ok()?;
+    let m = it.next()?.parse().ok()?;
+    let day = it.next()?.parse().ok()?;
+    Some((y, m, day))
+}
+
+/// Weekday name for a day count since the Unix epoch. 1970-01-01 was a
+/// Thursday, so (days + 4) mod 7 indexes 0=Sunday.
+fn weekday_name(days: i64, lang: &str) -> &'static str {
+    t(&format!("weekday{}", (days + 4).rem_euclid(7)), lang)
+}
+
+/// A `YYYY-MM-DD` date with its weekday, in the page language —
+/// 「11/14（六）」 / "Sat 11/14" (the criteria line's `stayDate` format).
+/// None when the date does not parse.
+pub(crate) fn date_with_weekday(date: &str, lang: &str) -> Option<String> {
+    let (y, m, d) = parse_ymd(date)?;
+    let wd = weekday_name(civil_days(y, m, d), lang);
+    Some(tf(
+        "stayDate",
+        lang,
+        &[("wd", wd), ("m", &m.to_string()), ("d", &d.to_string())],
+    ))
+}
+
 /// Days since 1970-01-01 for a civil (proleptic Gregorian) date.
-fn civil_days(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn civil_days(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -538,27 +603,41 @@ fn civil_days(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// The trip's 旅遊地: the stop with the most neighbors within 5 km (tie →
-/// earliest) — where the itinerary CONCENTRATES (the 九份 base for jiufen).
-/// Excursion stops (野柳/金山/淡水) must not drag the center off the base.
+/// The trip's 旅遊地: the legend stop NEAREST the destination center
+/// (`destination_config.lat/lon`; tie → earliest) — the center is what the
+/// destination registers as the trip's 旅遊地, so it decides. Neighbor counting
+/// is wrong for road trips (two adjacent lunch stops would outvote the stay
+/// town). Only when the destination has no center: the stop with the most
+/// neighbors within 5 km (tie → earliest) — where the itinerary concentrates.
 /// Returns its INDEX; the bbox is centered on the stop itself so the 🚩 sits
 /// exactly at the image center and the hub→stay distance spans a third of the
 /// frame.
-fn hub_stop(stops: &[crate::model::PoiStop]) -> usize {
-    let mut best = 0usize;
-    let mut best_cnt = 0usize;
-    for (i, s) in stops.iter().enumerate() {
-        let cnt = stops
+fn hub_stop(stops: &[crate::model::PoiStop], dest_center: Option<(f64, f64)>) -> usize {
+    if let Some((c_lat, c_lon)) = dest_center {
+        // min_by returns the FIRST minimum, so ties go to the earliest stop.
+        return stops
             .iter()
             .enumerate()
-            .filter(|(j, t)| *j != i && distance_km(s.lat, s.lon, t.lat, t.lon) <= 5.0)
-            .count();
-        if cnt > best_cnt {
-            best_cnt = cnt;
-            best = i;
-        }
+            .min_by(|(_, a), (_, b)| {
+                distance_km(c_lat, c_lon, a.lat, a.lon)
+                    .total_cmp(&distance_km(c_lat, c_lon, b.lat, b.lon))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
     }
-    best
+    let counts: Vec<usize> = stops
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            stops
+                .iter()
+                .enumerate()
+                .filter(|(j, t)| *j != i && distance_km(s.lat, s.lon, t.lat, t.lon) <= 5.0)
+                .count()
+        })
+        .collect();
+    let best_cnt = counts.iter().copied().max().unwrap_or(0);
+    counts.iter().position(|c| *c == best_cnt).unwrap_or(0)
 }
 
 /// Equirectangular distance in km (fine at Taiwan scale — minimap geometry only).
@@ -577,11 +656,151 @@ fn trim_num(v: f64) -> String {
     }
 }
 
+/// 本機 /voucher/ 連結的唯一產生點。path 以 "/voucher/" 開頭時：
+/// 去掉前綴後等於某筆 documents[i].r2_key，且該筆 sha256 長度 ≥ 12 → 加 "v=<sha256[..12]>"；
+/// 接著若 token 非空 → 加 "token=<t>"（v 在前、token 在後；第一個參數用 '?'，其後用 '&'）。
+/// path 不以 "/voucher/" 開頭（外部 URL）→ 原樣回傳，不加 v 也不加 token。
+pub(crate) fn voucher_href(
+    path: &str,
+    documents: &[crate::model::PlanDocument],
+    token: Option<&str>,
+) -> String {
+    if !path.starts_with("/voucher/") {
+        return path.to_string();
+    }
+    let mut href = path.to_string();
+    let key = &path["/voucher/".len()..];
+    if let Some(document) = documents.iter().find(|document| document.r2_key == key) {
+        // `get` instead of slicing: a malformed (non-ASCII) sha must drop the
+        // version, never panic the whole page.
+        if let Some(version) = document.sha256.get(..12) {
+            href.push_str("?v=");
+            href.push_str(version);
+        }
+    }
+    if let Some(token) = token.filter(|token| !token.is_empty()) {
+        href.push_str(if href.contains('?') { "&token=" } else { "?token=" });
+        href.push_str(token);
+    }
+    href
+}
+
+pub(crate) fn document_link(
+    document: &crate::model::PlanDocument,
+    lang: &str,
+    token: Option<&str>,
+) -> String {
+    let href = voucher_href(
+        &format!("/voucher/{}", document.r2_key),
+        std::slice::from_ref(document),
+        token,
+    );
+    let label = if lang == "en" { &document.label } else { &document.label_zh };
+    format!(
+        "<a class=\"doc-link\" data-doc=\"{}\" href=\"{}\" target=\"_blank\" rel=\"noopener\">📄 {}</a>",
+        esc(&document.doc_key),
+        esc_url_attr(&href),
+        esc(label)
+    )
+}
+
+pub(crate) fn day_documents(
+    documents: &[crate::model::PlanDocument],
+    day: i64,
+    lang: &str,
+    token: Option<&str>,
+) -> String {
+    let links = documents
+        .iter()
+        .filter(|document| document.days.contains(&day))
+        .map(|document| document_link(document, lang, token))
+        .collect::<String>();
+    if links.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"day-documents\">{links}</div>")
+    }
+}
+
+fn plan_documents(plan: &Plan, lang: &str, token: Option<&str>) -> String {
+    if plan.documents.is_empty() {
+        return String::new();
+    }
+    let mut h = format!(
+        "<section class=\"plan-documents summary-box\" id=\"{BLOCK_DOCS}\"><details data-block=\"{BLOCK_DOCS}\" open><summary><h2>{}</h2></summary><div class=\"document-list\">",
+        esc(t("ticketsVouchers", lang))
+    );
+    let rank = |document: &crate::model::PlanDocument| match document.kind.as_str() {
+        "flight_eticket" => 0,
+        "hotel_voucher" => 1,
+        "rail_ticket" => 2,
+        "tour_voucher" => 3,
+        _ => 4,
+    };
+    let mut documents = plan.documents.iter().collect::<Vec<_>>();
+    documents.sort_by(|a, b| {
+        (rank(a), a.sort_order)
+            .cmp(&(rank(b), b.sort_order))
+            .then_with(|| a.doc_key.cmp(&b.doc_key))
+    });
+    let unit = super::day::search_unit_attrs(Some(t("ticketsVouchers", lang)));
+    for document in documents {
+        h.push_str(&format!("<div class=\"document-item\"{unit}>"));
+        h.push_str(&document_link(document, lang, token));
+        if !document.days.is_empty() {
+            h.push_str("<span class=\"document-days\">");
+            for day in &document.days {
+                h.push_str(&format!(
+                    "<span class=\"document-day\">{}</span>",
+                    esc(&tf("dayLabel", lang, &[("day", &day.to_string())]))
+                ));
+            }
+            h.push_str("</span>");
+        }
+        h.push_str("</div>");
+    }
+    h.push_str("</div></details></section>");
+    h
+}
+
+/// Stable ids of the plan page's collapsible blocks: the element id the TOC
+/// links to (render/mod.rs `page_toc`) and the `data-block` key the inline
+/// collapse-memory script stores the block's open/closed state under.
+pub const BLOCK_DOCS: &str = "sec-docs";
+pub const BLOCK_SUMMARY: &str = "sec-summary";
+
+/// The documents block followed by the booking summary (both, in that order).
+/// The plan page places them separately (render/mod.rs: 預訂總表 then 文件, in
+/// the reference group below the day cards) via [`booking_summary`] and
+/// [`documents_block`].
+#[cfg(test)]
 pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
+    let mut h = documents_block(plan, lang, token);
+    h.push_str(&booking_summary(plan, lang, token));
+    h
+}
+
+/// The 🎫 票券與憑證 block (every plan document, ranked by kind); "" without documents.
+pub fn documents_block(plan: &Plan, lang: &str, token: Option<&str>) -> String {
+    plan_documents(plan, lang, token)
+}
+
+/// The search label of a booking-summary row: 「預訂總表 · 航班」.
+fn summary_unit(part: &str, lang: &str) -> String {
+    super::day::search_unit_attrs(Some(&format!("{} · {part}", t("bookingSummary", lang))))
+}
+
+/// The 預訂總表 block alone.
+pub fn booking_summary(plan: &Plan, lang: &str, token: Option<&str>) -> String {
     let mut h = String::new();
     // `summary-box` adds the dashed frame (user visibility request); the plan map
     // slot is rendered ABOVE this section (render_plan), never inside the frame.
-    h.push_str("<section class=\"booking-summary summary-box\">");
+    // One collapsible block (native <details open>, same pattern as the weather
+    // overview): its own title in the <summary>, the section headings below it.
+    h.push_str(&format!(
+        "<section class=\"booking-summary summary-box\" id=\"{BLOCK_SUMMARY}\"><details data-block=\"{BLOCK_SUMMARY}\" open><summary><h2>{}</h2></summary>",
+        esc(t("bookingSummary", lang))
+    ));
 
     // Package offer (booking-summary package row) — the chosen plan_offer + its
     // selected-date price. Only shown when a package was selected (flight+hotel
@@ -592,7 +811,7 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
             let heading = t("package", lang);
             h.push_str(&format!("<h2>{}</h2>", esc(heading)));
             h.push_str("<div class=\"booking-grid\">");
-            h.push_str("<div class=\"booking-item package\">");
+            h.push_str(&format!("<div class=\"booking-item package\"{}>", summary_unit(heading, lang)));
             h.push_str("<span class=\"booking-icon\">📦</span>");
             h.push_str("<div class=\"booking-detail\">");
             let title = join_parts(&[offer.source_id.clone(), offer.product_code.clone()]);
@@ -624,16 +843,31 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
     // A booking made without ever marking a --recommend pick falls back to
     // showing every stored candidate, so the section can never silently vanish.
     // Booked-FIT framing only when the selected offer IS one of the compared
-    // FIT packages — an Agoda/self-booked P4 must not claim an FIT was booked.
-    let fit_booked = plan.p4_status == "booked"
-        && plan
-            .offer
-            .as_ref()
-            .is_some_and(|o| plan.fit_offers.iter().any(|fit| fit.source_id == o.source_id));
+    // FIT packages — an Agoda/self-booked P4 must not claim an FIT was booked —
+    // or when a listed FIT carries the `set-fit-offer --booked` marker (a plan
+    // booked via set-flight/set-hotel has no offer selection at all).
+    // `confirmed` is past `booked` on the ladder; it is still a booked stay.
+    let p4_booked = matches!(plan.p4_status.as_str(), "booked" | "confirmed");
+    let booked_by_marker = p4_booked && plan.fit_offers.iter().any(|fit| fit.booked);
+    let fit_booked = booked_by_marker
+        || (p4_booked
+            && plan
+                .offer
+                .as_ref()
+                .is_some_and(|o| plan.fit_offers.iter().any(|fit| fit.source_id == o.source_id)));
     let has_recommended = plan.fit_offers.iter().any(|fit| fit.recommended);
+    // Marker path: only the marked offer(s). Its offers row is a pre-booking
+    // quote, so the card's flight/hotel rows come from the plan's real booking
+    // and the quote price is not shown (the FIT note carries the real price).
     let shown_fit_offers: Vec<_> = plan.fit_offers
         .iter()
-        .filter(|fit| !fit_booked || !has_recommended || fit.recommended)
+        .filter(|fit| {
+            if booked_by_marker {
+                fit.booked
+            } else {
+                !fit_booked || !has_recommended || fit.recommended
+            }
+        })
         .collect();
     if !shown_fit_offers.is_empty() {
         h.push_str(&format!(
@@ -674,7 +908,9 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
                     .find(|name| !name.is_empty())
                     .unwrap_or(source_id)
             };
-            let recommended = offers.iter().any(|fit| fit.recommended);
+            let recommended = offers
+                .iter()
+                .any(|fit| fit.recommended || (booked_by_marker && fit.booked));
             let rec_class = if recommended { " is-recommended" } else { "" };
             let header_badge = if recommended {
                 format!(
@@ -719,14 +955,22 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
                 } else {
                     t("priceUnconfirmed", lang).to_string()
                 };
-                let mut date_text = if fit.departure_date.is_empty() {
+                let mut date_text = if booked_by_marker {
+                    // The quote's dates/availability are pre-booking; the trip's
+                    // own date anchors are what was booked.
+                    if plan.start_date.is_empty() || plan.end_date.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}–{}", plan.start_date, plan.end_date)
+                    }
+                } else if fit.departure_date.is_empty() {
                     t("dateUnconfirmed", lang).to_string()
                 } else if fit.return_date.is_empty() {
                     tf("departNoReturn", lang, &[("date", &fit.departure_date)])
                 } else {
                     format!("{}–{}", fit.departure_date, fit.return_date)
                 };
-                if fit.nights > 0 {
+                if fit.nights > 0 && !booked_by_marker {
                     date_text.push_str(&format!(
                         " · {}",
                         tf(
@@ -736,23 +980,38 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
                         )
                     ));
                 }
-                if !fit.availability.is_empty() {
+                if !fit.availability.is_empty() && !booked_by_marker {
                     date_text.push_str(&format!(" · {}", fit.availability));
                 }
 
                 h.push_str("<div class=\"fit-agency-offer\">");
                 h.push_str(&format!("<div class=\"fit-detail-row\"><span class=\"fit-detail-label\">{}</span><span>{}</span></div>", esc(t("fitAgency", lang)), esc(source)));
-                let flights = [
-                    fit.airline.as_str(),
-                    fit.flight_outbound.as_str(),
-                    fit.flight_return.as_str(),
-                ]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
+                let (flights, hotel) = if booked_by_marker {
+                    // The plan's actual booking — the same flight_legs / hotels
+                    // rows the Flights and Hotel blocks below render.
+                    (
+                        booked_flights_text(plan),
+                        plan.hotel
+                            .as_ref()
+                            .map(|row| hotel_display_name(row, lang))
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    (
+                        [
+                            fit.airline.as_str(),
+                            fit.flight_outbound.as_str(),
+                            fit.flight_return.as_str(),
+                        ]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                        hotel.to_string(),
+                    )
+                };
                 h.push_str(&format!("<div class=\"fit-detail-row\"><span class=\"fit-detail-label\">{}</span><span>{}</span></div>", esc(t("fitFlights", lang)), esc(if flights.is_empty() { "—" } else { &flights })));
-                h.push_str(&format!("<div class=\"fit-detail-row\"><span class=\"fit-detail-label\">{}</span><span>{}</span></div>", esc(t("fitHotel", lang)), esc(hotel)));
+                h.push_str(&format!("<div class=\"fit-detail-row\"><span class=\"fit-detail-label\">{}</span><span>{}</span></div>", esc(t("fitHotel", lang)), esc(if hotel.is_empty() { "—" } else { &hotel })));
                 let room = fit_text(lang, &fit.room_zh, &fit.room_en);
                 if !room.is_empty() {
                     h.push_str(&format!(
@@ -761,10 +1020,12 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
                         esc(&room)
                     ));
                 }
-                h.push_str(&format!("<div class=\"fit-detail-row\"><span class=\"fit-detail-label\">{}</span><span class=\"fit-detail-price\">{}</span></div>", esc(t("fitPrice", lang)), esc(&price)));
+                if !booked_by_marker {
+                    h.push_str(&format!("<div class=\"fit-detail-row\"><span class=\"fit-detail-label\">{}</span><span class=\"fit-detail-price\">{}</span></div>", esc(t("fitPrice", lang)), esc(&price)));
+                }
                 h.push_str(&fit_badge_html(
                     lang,
-                    fit.recommended,
+                    fit.recommended || (booked_by_marker && fit.booked),
                     fit_booked,
                     if fit_booked { None } else { fit_price_badge(fit, &plan.fit_offers) },
                 ));
@@ -775,10 +1036,12 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
                         esc(&reason)
                     ));
                 }
-                h.push_str(&format!(
-                    "<div class=\"fit-detail-meta\">{}</div>",
-                    esc(&date_text)
-                ));
+                if !date_text.is_empty() {
+                    h.push_str(&format!(
+                        "<div class=\"fit-detail-meta\">{}</div>",
+                        esc(&date_text)
+                    ));
+                }
                 h.push_str("</div>");
             }
             h.push_str("</div></details>");
@@ -813,7 +1076,7 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
                 rs(f, "arrival_time"),
             ]);
             let date = rs(f, "flight_date");
-            h.push_str("<div class=\"booking-item flight\">");
+            h.push_str(&format!("<div class=\"booking-item flight\"{}>", summary_unit(t("flights", lang), lang)));
             h.push_str("<span class=\"booking-icon\">✈️</span>");
             h.push_str("<div class=\"booking-detail\">");
             let display = join_parts(&[number.clone(), airline.clone()]);
@@ -836,18 +1099,13 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
 
     // Hotel
     if let Some(hotel) = &plan.hotel {
-        let name_zh = rs(hotel, "name_zh");
-        let name = if lang == "zh" && !name_zh.is_empty() {
-            name_zh
-        } else {
-            rs(hotel, "name")
-        };
+        let name = hotel_display_name(hotel, lang);
         let check_in = rs(hotel, "check_in");
         let notes = rs(hotel, "notes");
         let voucher_url = rs(hotel, "voucher_url");
         h.push_str(&format!("<h2>{}</h2>", esc(t("hotel", lang))));
         h.push_str("<div class=\"booking-grid\">");
-        h.push_str("<div class=\"booking-item hotel\">");
+        h.push_str(&format!("<div class=\"booking-item hotel\"{}>", summary_unit(t("hotel", lang), lang)));
         h.push_str("<span class=\"booking-icon\">🏨</span>");
         h.push_str("<div class=\"booking-detail\">");
         h.push_str(&format!(
@@ -873,15 +1131,12 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
         // Voucher PDF link (own /voucher/* R2 route). 404s until the PDF is uploaded.
         // The /voucher/* route is auth-gated (same scope as the plan view), so a
         // tokenless link would 403 on click. Thread the page's token onto local
-        // voucher links so the click carries the SAME token the page loaded with.
+        // voucher links so the click carries the SAME token the page loaded with —
+        // via voucher_href, the single /voucher/ link producer (adds ?v=<sha>
+        // when the hotel PDF matches a plan_documents row; external URLs pass
+        // through unchanged).
         if !voucher_url.is_empty() {
-            let mut href = voucher_url.clone();
-            if voucher_url.starts_with("/voucher/") {
-                if let Some(tok) = token.filter(|t| !t.is_empty()) {
-                    href.push_str("?token=");
-                    href.push_str(tok);
-                }
-            }
+            let href = voucher_href(&voucher_url, &plan.documents, token);
             h.push_str(&format!(
                 "<a class=\"voucher-link\" href=\"{}\" target=\"_blank\" rel=\"noopener\">📄 {}</a>",
                 esc_url_attr(&href), esc(t("voucher", lang))
@@ -902,7 +1157,7 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
     // Domestic stays (Taiwan, via bookings_current category=accommodation)
     // P4-aware: when p4_status == booked, this is the primary block; when pending/selecting
     // and there is no booked stay, the block is hidden (empty → no render).
-    let is_booked = plan.p4_status == "booked";
+    let is_booked = matches!(plan.p4_status.as_str(), "booked" | "confirmed");
     if !plan.domestic_stays.is_empty() {
         let domestic_title = if is_booked {
             t("bookedAccommodation", lang)
@@ -933,7 +1188,7 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
             } else {
                 "booking-item domestic"
             };
-            h.push_str(&format!("<div class=\"{item_class}\">"));
+            h.push_str(&format!("<div class=\"{item_class}\"{}>", summary_unit(domestic_title, lang)));
             h.push_str("<span class=\"booking-icon\">🏠</span>");
             h.push_str("<div class=\"booking-detail\">");
             h.push_str(&format!(
@@ -1042,7 +1297,7 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
                         h.push_str("</div>");
                     }
                     if let (Some(la), Some(lo)) = (c.latitude, c.longitude) {
-                        h.push_str(&candidate_minimap(c, la, lo, &plan.poi_stops, lang));
+                        h.push_str(&candidate_minimap(c, la, lo, &plan.poi_stops, plan.dest_center, lang));
                     }
                     h.push_str("</div>");
                 }
@@ -1058,19 +1313,17 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
     //   pending/selecting/empty → 「🏨 海景候選 · 正在選」 (candidates as primary, dashed frame)
     // Only RANKED candidates render — an unranked row is a ruled-out/backup
     // note that fails the trip's hard conditions (浴缸×海景 for jiufen), not a
-    // card to compare (user request 2026-09-28: 不合條件的不列出). An
-    // all-unranked set is data still being entered (nothing decided yet), so it
-    // still shows everything — an empty section would hide in-progress work.
-    let ranked: Vec<&crate::model::DomesticCandidate> = plan
+    // card to compare (user request 2026-09-28: 不合條件的不列出). Ranking is
+    // the publish switch: zero ranked → no candidate section at all (no
+    // heading, no empty frame; it has no TOC entry). The owner unranks every
+    // row on purpose to hide an undecided set (ne_coast, 2026-11-19), so there
+    // is deliberately no "show everything when nothing is ranked" fallback.
+    let show: Vec<&crate::model::DomesticCandidate> = plan
         .candidates
         .iter()
         .filter(|c| c.ranking.is_some())
         .collect();
-    let show: Vec<&crate::model::DomesticCandidate> = if ranked.is_empty() {
-        plan.candidates.iter().collect()
-    } else {
-        ranked.clone()
-    };
+    let ranked = &show;
     if !show.is_empty() {
         let (cand_title, cand_sub): (&str, Option<&str>) = if is_booked {
             (
@@ -1132,7 +1385,7 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
                 "<div class=\"candidate-ranking\"><span class=\"candidate-ranking-title\">{}</span><ol>",
                 esc(t("recommendOrder", lang))
             ));
-            for c in &ranked {
+            for c in ranked {
                 let title = if c.room_type.is_empty() {
                     c.hotel_name.clone()
                 } else {
@@ -1157,8 +1410,7 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
             h.push_str("</ol></div>");
         }
         h.push_str("<div class=\"candidate-grid\">");
-        // `show` is ranked-only (or everything when nothing is ranked yet) —
-        // unranked rows are 不合條件, not cards to compare. Booked state shows
+        // `show` is ranked-only — unranked rows are 不合條件, not cards to compare. Booked state shows
         // the same set flat (ranking is history then, not advice).
         for c in &show {
             let title = if c.room_type.is_empty() {
@@ -1301,7 +1553,7 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
                 .filter(|g| !is_placeholder_image(&g.image_url))
                 .collect();
             let minimap = match (c.latitude, c.longitude) {
-                (Some(lat), Some(lon)) => Some(candidate_minimap(c, lat, lon, &plan.poi_stops, lang)),
+                (Some(lat), Some(lon)) => Some(candidate_minimap(c, lat, lon, &plan.poi_stops, plan.dest_center, lang)),
                 _ => None,
             };
             if minimap.is_some() || !gallery.is_empty() {
@@ -1342,7 +1594,7 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
             let route = rs(tr, "selected_route");
             let dur = rs(tr, "selected_duration_min");
             let price = rs(tr, "selected_price_yen");
-            h.push_str("<div class=\"booking-item transfer\">");
+            h.push_str(&format!("<div class=\"booking-item transfer\"{}>", summary_unit(t("transfers", lang), lang)));
             h.push_str("<span class=\"booking-icon\">🚃</span>");
             h.push_str("<div class=\"booking-detail\">");
             if !title.is_empty() {
@@ -1404,7 +1656,7 @@ pub fn render(plan: &Plan, lang: &str, token: Option<&str>) -> String {
         h.push_str("</div>");
     }
 
-    h.push_str("</section>");
+    h.push_str("</details></section>");
     h
 }
 
@@ -1648,6 +1900,146 @@ mod tests {
         assert!(zh.contains("<h2>已訂 FIT 方案</h2>"), "{zh}");
         assert!(zh.contains("21,646"), "{zh}");
         assert!(zh.contains("18,990"), "{zh}");
+    }
+
+    /// The FIT section only: from the agency list up to the next heading
+    /// (the Flights / Hotel blocks below repeat the real booking on purpose).
+    fn fit_section(html: &str) -> &str {
+        let start = html.find("fit-agency-list").expect("FIT section rendered");
+        let rest = &html[start..];
+        &rest[..rest.find("<h2>").unwrap_or(rest.len())]
+    }
+
+    fn row(pairs: &[(&str, &str)]) -> Row {
+        let mut r = Row::new();
+        for (k, v) in pairs {
+            r.insert((*k).into(), serde_json::json!(v));
+        }
+        r
+    }
+
+    /// kyoto-nov shape: P4 booked via set-flight/set-hotel (no offer selection),
+    /// the FIT list holds a pre-booking quote for the agency actually used.
+    fn marker_booked_plan() -> Plan {
+        let mut quote = sample_fit("liontravel", 30123, "TWD", false, "實付 TWD 25,000／人");
+        quote.hotel_name = "QUOTE HOTEL".into();
+        quote.airline = "QUOTE AIR".into();
+        quote.flight_outbound = "QQ100".into();
+        quote.departure_date = "2026-11-01".into();
+        quote.availability = "剩 2 位".into();
+        quote.booked = true;
+        Plan {
+            p4_status: "booked".into(),
+            start_date: "2026-11-12".into(),
+            end_date: "2026-11-16".into(),
+            fit_compare_zh: "訂購前比價條件".into(),
+            fit_offers: vec![quote, sample_fit("lifetour", 18990, "TWD", true, "")],
+            flights: vec![row(&[
+                ("flight_number", "CI152"),
+                ("airline", "China Airlines"),
+                ("departure_code", "TPE"),
+                ("arrival_code", "KIX"),
+                ("flight_date", "2026-11-12"),
+            ])],
+            hotel: Some(row(&[("name", "Real Kyoto Hotel"), ("name_zh", "京都真實飯店")])),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fit_booked_marker_shows_only_the_marked_offer_with_the_real_booking() {
+        let plan = marker_booked_plan();
+        let zh = render(&plan, "zh", None);
+        assert!(zh.contains("<h2>已訂 FIT 方案</h2>"), "{zh}");
+        assert!(!zh.contains("FIT 方案比較"), "{zh}");
+        assert!(!zh.contains("訂購前比價條件"), "{zh}");
+        let fit = fit_section(&zh);
+        // Only the marked offer: the unmarked (even recommended) one is gone.
+        assert!(!zh.contains("18,990"), "{zh}");
+        assert!(!fit.contains("lifetour"), "{fit}");
+        // Flight / hotel rows are the plan's actual booking, not the quote.
+        assert!(fit.contains("2026-11-12 CI152 China Airlines TPE→KIX"), "{fit}");
+        assert!(fit.contains("<span>京都真實飯店</span>"), "{fit}");
+        assert!(!fit.contains("QUOTE HOTEL") && !fit.contains("QQ100"), "{fit}");
+        assert!(!fit.contains("QUOTE AIR"), "{fit}");
+        // No pre-booking price row; the note carries the real price.
+        assert!(!zh.contains("30,123"), "{zh}");
+        assert!(!fit.contains("價格"), "{fit}");
+        assert!(!fit.contains("最低價") && !fit.contains("貴 TWD"), "{fit}");
+        assert!(fit.contains("實付 TWD 25,000／人"), "{fit}");
+        // Quote dates/availability give way to the trip's own dates.
+        assert!(fit.contains("2026-11-12–2026-11-16"), "{fit}");
+        assert!(!fit.contains("2026-11-01") && !fit.contains("剩 2 位"), "{fit}");
+        assert!(fit.contains("fit-badge-rec\">已訂</span>"), "{fit}");
+        let en = render(&plan, "en", None);
+        assert!(en.contains("<h2>Booked FIT package</h2>"), "{en}");
+        let fit = fit_section(&en);
+        assert!(fit.contains("<span>Real Kyoto Hotel</span>"), "{fit}");
+        assert!(!fit.contains("Price"), "{fit}");
+        assert!(fit.contains("fit-badge-rec\">Booked</span>"), "{fit}");
+    }
+
+    #[test]
+    fn fit_booked_marker_without_real_booking_rows_shows_dashes() {
+        let mut plan = marker_booked_plan();
+        plan.flights.clear();
+        plan.hotel = None;
+        let zh = render(&plan, "zh", None);
+        let fit = fit_section(&zh);
+        assert!(!fit.contains("QUOTE HOTEL") && !fit.contains("QQ100"), "{fit}");
+        assert!(fit.contains("<span>—</span>"), "{fit}");
+    }
+
+    #[test]
+    fn fit_list_without_marker_or_selection_keeps_the_comparison_heading() {
+        // P4 booked, nothing marked, no selection: unchanged comparison framing.
+        let mut plan = marker_booked_plan();
+        for fit in &mut plan.fit_offers {
+            fit.booked = false;
+        }
+        let zh = render(&plan, "zh", None);
+        assert!(zh.contains("FIT 方案比較（優先評估，非已訂）"), "{zh}");
+        assert!(!zh.contains("已訂 FIT 方案"), "{zh}");
+        assert!(zh.contains("訂購前比價條件"), "{zh}");
+        let fit = fit_section(&zh);
+        assert!(fit.contains("30,123") && fit.contains("18,990"), "{fit}");
+        assert!(fit.contains("QUOTE HOTEL") && fit.contains("QQ100"), "{fit}");
+        assert!(!fit.contains("京都真實飯店"), "{fit}");
+    }
+
+    #[test]
+    fn fit_marker_is_ignored_until_p4_is_booked() {
+        let mut plan = marker_booked_plan();
+        plan.p4_status = "selecting".into();
+        let zh = render(&plan, "zh", None);
+        assert!(zh.contains("FIT 方案比較（優先評估，非已訂）"), "{zh}");
+        let fit = fit_section(&zh);
+        assert!(fit.contains("30,123") && fit.contains("18,990"), "{fit}");
+        assert!(!fit.contains("fit-badge-rec\">已訂"), "{fit}");
+    }
+
+    #[test]
+    fn fit_selection_booking_is_unchanged_by_the_marker_path() {
+        // Selection-based booking: the selected offer's FIT card keeps its quote
+        // flight/hotel/price rows — the real-booking substitution is marker-only.
+        let mut plan = marker_booked_plan();
+        for fit in &mut plan.fit_offers {
+            fit.booked = false;
+        }
+        plan.offer = Some(Offer {
+            source_id: "liontravel".into(),
+            ..Default::default()
+        });
+        plan.fit_offers[0].recommended = true;
+        plan.fit_offers[1].recommended = false;
+        let zh = render(&plan, "zh", None);
+        assert!(zh.contains("<h2>已訂 FIT 方案</h2>"), "{zh}");
+        let fit = fit_section(&zh);
+        assert!(fit.contains("30,123") && fit.contains("價格"), "{fit}");
+        assert!(fit.contains("QUOTE HOTEL") && fit.contains("QQ100"), "{fit}");
+        assert!(!fit.contains("京都真實飯店"), "{fit}");
+        assert!(!fit.contains("18,990"), "{fit}");
+        assert!(fit.contains("2026-11-01") && fit.contains("剩 2 位"), "{fit}");
     }
 
     #[test]
@@ -2079,6 +2471,164 @@ mod tests {
         assert!(!html.contains("voucher-link"));
     }
 
+    fn sha_doc(r2_key: &str, sha256: &str) -> crate::model::PlanDocument {
+        crate::model::PlanDocument {
+            doc_key: "flight".into(),
+            kind: "flight_eticket".into(),
+            label: "Flight e-ticket".into(),
+            label_zh: "電子機票".into(),
+            sort_order: 0,
+            r2_key: r2_key.into(),
+            days: vec![],
+            sha256: sha256.into(),
+        }
+    }
+
+    #[test]
+    fn voucher_href_versions_matching_document() {
+        // r2_key matches after stripping "/voucher/" and sha256 >= 12 chars →
+        // v=<first 12> FIRST, token after it ('?' then '&').
+        let documents = vec![sha_doc("p-1/doc-flight.pdf", "0123456789abcdef")];
+        assert_eq!(
+            super::voucher_href("/voucher/p-1/doc-flight.pdf", &documents, Some("t0k")),
+            "/voucher/p-1/doc-flight.pdf?v=0123456789ab&token=t0k"
+        );
+        // Without a token → only v; empty-string token counts as no token.
+        assert_eq!(
+            super::voucher_href("/voucher/p-1/doc-flight.pdf", &documents, None),
+            "/voucher/p-1/doc-flight.pdf?v=0123456789ab"
+        );
+        assert_eq!(
+            super::voucher_href("/voucher/p-1/doc-flight.pdf", &documents, Some("")),
+            "/voucher/p-1/doc-flight.pdf?v=0123456789ab"
+        );
+    }
+
+    #[test]
+    fn voucher_href_unmatched_hotel_has_no_v() {
+        // Hotel voucher_url that matches no plan_documents row → no v, token still carried.
+        assert_eq!(
+            super::voucher_href("/voucher/okinawa-2026/azat-voucher.pdf", &[], Some("t")),
+            "/voucher/okinawa-2026/azat-voucher.pdf?token=t"
+        );
+    }
+
+    #[test]
+    fn voucher_href_short_or_empty_sha_has_no_v() {
+        // "01234567890é": byte 12 falls inside 'é' — must drop v, not panic.
+        for sha in ["", "abc", "01234567890é"] {
+            let documents = vec![sha_doc("p-1/doc-flight.pdf", sha)];
+            let href =
+                super::voucher_href("/voucher/p-1/doc-flight.pdf", &documents, Some("t0k"));
+            assert!(!href.contains("v="), "sha={sha:?} produced {href}");
+            assert_eq!(href, "/voucher/p-1/doc-flight.pdf?token=t0k");
+        }
+    }
+
+    #[test]
+    fn voucher_href_external_unchanged() {
+        // External (non-/voucher/) URLs are returned verbatim: no v, no token.
+        let documents = vec![sha_doc("p-1/doc-flight.pdf", "0123456789abcdef")];
+        assert_eq!(
+            super::voucher_href("https://example.com/x.pdf", &documents, Some("t0k")),
+            "https://example.com/x.pdf"
+        );
+    }
+
+    #[test]
+    fn hotel_and_document_links_share_versioning() {
+        // Same r2_key as a plan document AND as the hotel voucher_url → both
+        // hrefs identical and versioned. In the HTML the separator is a RAW '&':
+        // esc_url_attr deliberately preserves '&' (pinned by
+        // esc_url_attr_preserves_ampersand_neutralizes_quotes) — see SDD ledger
+        // ruling for plan Review Focus 1.
+        let mut hotel = Row::new();
+        hotel.insert("name".into(), serde_json::json!("HOTEL AZAT NAHA"));
+        hotel.insert(
+            "voucher_url".into(),
+            serde_json::json!("/voucher/p-1/doc-flight.pdf"),
+        );
+        let plan = Plan {
+            hotel: Some(hotel),
+            documents: vec![sha_doc("p-1/doc-flight.pdf", "0123456789abcdef")],
+            ..Default::default()
+        };
+        let html = render(&plan, "zh", Some("t0k"));
+        let href_of = |html: &str, class: &str| -> String {
+            let start = html.find(&format!("class=\"{class}\"")).expect(class);
+            let seg = &html[start..];
+            let hs = seg.find("href=\"").expect("href") + "href=\"".len();
+            let rest = &seg[hs..];
+            let he = rest.find('"').expect("closing quote");
+            rest[..he].to_string()
+        };
+        let doc_href = href_of(&html, "doc-link");
+        let hotel_href = href_of(&html, "voucher-link");
+        assert_eq!(doc_href, hotel_href);
+        assert_eq!(doc_href, "/voucher/p-1/doc-flight.pdf?v=0123456789ab&token=t0k");
+        assert_eq!(html.matches("?v=0123456789ab&token=t0k").count(), 2);
+    }
+
+    fn document(key: &str, kind: &str, sort_order: i64) -> crate::model::PlanDocument {
+        crate::model::PlanDocument {
+            doc_key: key.into(),
+            kind: kind.into(),
+            label: "Flight <\"&".into(),
+            label_zh: "電子機票".into(),
+            sort_order,
+            r2_key: format!("p-1/doc-{key}.pdf"),
+            sha256: String::new(),
+            days: vec![1, 5],
+        }
+    }
+
+    #[test]
+    fn no_plan_documents_renders_no_document_section() {
+        let html = render(&Plan::default(), "zh", None);
+        assert!(!html.contains("plan-documents"));
+        assert!(!html.contains("doc-link"));
+    }
+
+    #[test]
+    fn plan_documents_sort_by_kind_sort_order_and_key_before_booking_summary() {
+        let plan = Plan {
+            documents: vec![
+                document("tour", "tour_voucher", -10),
+                document("rail", "rail_ticket", 0),
+                document("hotel", "hotel_voucher", 0),
+                document("flight-b", "flight_eticket", 0),
+                document("flight-a", "flight_eticket", 0),
+            ],
+            ..Default::default()
+        };
+        let html = render(&plan, "zh", Some("t0k"));
+        let section = html.find("plan-documents").unwrap();
+        assert!(section < html.find("booking-summary").unwrap());
+        let keys = ["flight-a", "flight-b", "hotel", "rail", "tour"];
+        let positions = keys.map(|key| html.find(&format!("data-doc=\"{key}\"")).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{positions:?}");
+        assert!(html.contains("href=\"/voucher/p-1/doc-flight-a.pdf?token=t0k\""));
+        assert!(html.contains("第 1 天"));
+        assert!(html.contains("第 5 天"));
+    }
+
+    #[test]
+    fn plan_document_labels_switch_language_and_escape_data() {
+        let plan = Plan {
+            documents: vec![document("flight", "flight_eticket", 0)],
+            ..Default::default()
+        };
+        let zh = render(&plan, "zh", None);
+        assert!(zh.contains("🎫 票券與憑證"));
+        assert!(zh.contains("📄 電子機票"));
+        assert!(!zh.contains("Flight <\"&"));
+        let en = render(&plan, "en", None);
+        assert!(en.contains("🎫 Tickets &amp; vouchers"));
+        assert!(en.contains("📄 Flight &lt;&quot;&amp;</a>"));
+        assert!(en.contains("Day 1"));
+        assert!(!en.contains("Flight <\"&"));
+    }
+
     #[test]
     fn empty_plan_renders_no_section_headings() {
         let plan = Plan::default();
@@ -2092,7 +2642,27 @@ mod tests {
     fn summary_section_carries_dashed_box_class() {
         let plan = Plan::default();
         let html = render(&plan, "en", None);
-        assert!(html.contains("<section class=\"booking-summary summary-box\">"));
+        assert!(html.contains("<section class=\"booking-summary summary-box\" id=\"sec-summary\">"), "{html}");
+    }
+
+    #[test]
+    fn summary_and_documents_are_open_collapsible_blocks() {
+        let plan = Plan {
+            documents: vec![document("flight", "flight_eticket", 0)],
+            ..Default::default()
+        };
+        let html = render(&plan, "zh", None);
+        assert!(html.contains(
+            "<section class=\"plan-documents summary-box\" id=\"sec-docs\"><details data-block=\"sec-docs\" open><summary><h2>🎫 票券與憑證</h2></summary><div class=\"document-list\">"
+        ), "{html}");
+        assert!(html.contains(
+            "<section class=\"booking-summary summary-box\" id=\"sec-summary\"><details data-block=\"sec-summary\" open><summary><h2>預訂總表</h2></summary>"
+        ), "{html}");
+        // Each section closes its details before itself.
+        assert_eq!(html.matches("</details></section>").count(), 2, "{html}");
+        let en = render(&Plan::default(), "en", None);
+        assert!(en.contains("<summary><h2>Booking summary</h2></summary>"), "{en}");
+        assert!(en.ends_with("</details></section>"), "{en}");
     }
 
     #[test]
@@ -2124,6 +2694,7 @@ mod tests {
         let plan = Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "海論".into(),
                 room_type: "海景雙人房".into(),
@@ -2153,6 +2724,7 @@ mod tests {
         let plan = Plan {
             p4_status: "booked".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "海論".into(),
                 room_type: "海景雙人房".into(),
@@ -2185,6 +2757,7 @@ mod tests {
                 ..Default::default()
             }],
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "漫海聽風".into(),
                 room_type: "海景四人房".into(),
@@ -2338,6 +2911,7 @@ mod tests {
             p4_status: "selecting".into(),
             poi_stops: stops.clone(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "魚礁十五號".into(),
                 room_type: "四人房－附浴缸".into(),
@@ -2421,12 +2995,122 @@ mod tests {
         );
     }
 
+    fn stop(label: &str, lat: f64, lon: f64) -> crate::model::PoiStop {
+        crate::model::PoiStop { label: label.into(), lat, lon }
+    }
+
+    #[test]
+    fn hub_stop_ne_coast_shape_picks_stay_town_not_inland_lunch_pair() {
+        // ne-coast-2026: the two 坪林 stops are 0.4 km apart (1 neighbor each),
+        // yet the hub is 頭城 — the stop nearest the destination center.
+        let stops = vec![
+            stop("紅樹林", 25.1670, 121.4590),
+            stop("長榮小吃", 25.1290, 121.8100),
+            stop("鼻頭角公園", 25.1280, 121.9160),
+            stop("頭城（住宿待定）", 24.8590, 121.8230),
+            stop("坪林廟口小吃", 24.9380, 121.7110),
+            stop("坪林茶業博物館", 24.9400, 121.7140),
+        ];
+        assert_eq!(hub_stop(&stops, Some((24.8592, 121.8233))), 3);
+    }
+
+    #[test]
+    fn hub_stop_jiufen_current_shape_picks_stop_nearest_center() {
+        // jiufen legend today: 紅樹林–淡水 are ~2.5 km apart (1 neighbor each)
+        // but ~40 km from 九份; 漫海聽風 is nearest the center.
+        let stops = vec![
+            stop("紅樹林", 25.1544087, 121.4588321),
+            stop("漫海聽風", 25.1219308, 121.8613979),
+            stop("野柳海洋世界", 25.2051456, 121.69138),
+            stop("金山老街", 25.221883, 121.6361852),
+            stop("淡水", 25.1727, 121.4377),
+        ];
+        assert_eq!(hub_stop(&stops, Some((25.109, 121.844))), 1);
+    }
+
+    #[test]
+    fn candidate_minimap_hub_flag_is_stop_nearest_plan_dest_center() {
+        use crate::model::DomesticCandidate;
+        // Two 坪林 stops outvote 頭城 on neighbor count; with dest_center on
+        // the plan the 🚩 must sit on 頭城, and without it on the cluster.
+        let mk = |center: Option<(f64, f64)>| Plan {
+            p4_status: "selecting".into(),
+            poi_stops: vec![
+                stop("紅樹林", 25.1544, 121.4588),
+                stop("坪林廟口", 24.9380, 121.7110),
+                stop("坪林茶博", 24.9400, 121.7140),
+                stop("頭城", 24.8590, 121.8230),
+            ],
+            dest_center: center,
+            candidates: vec![DomesticCandidate {
+                ranking: Some(1),
+                id: "c1".into(),
+                hotel_name: "海邊旅店".into(),
+                price_twd: 3000,
+                latitude: Some(24.8700),
+                longitude: Some(121.8300),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let with = render(&mk(Some((24.8592, 121.8233))), "zh", None);
+        assert!(with.contains("🚩<em class=\"cand-minimap-hub-label\">頭城"), "{with}");
+        let without = render(&mk(None), "zh", None);
+        assert!(without.contains("🚩<em class=\"cand-minimap-hub-label\">坪林廟口"), "{without}");
+    }
+
+    #[test]
+    fn hub_stop_center_beats_neighbor_count() {
+        // 3 stops cluster far from the center (2 neighbors each); a lone stop
+        // sits on the center -> the lone stop wins.
+        let stops = vec![
+            stop("far-a", 25.2000, 121.4000),
+            stop("far-b", 25.2010, 121.4010),
+            stop("far-c", 25.2020, 121.4020),
+            stop("on-center", 24.8590, 121.8230),
+        ];
+        assert_eq!(hub_stop(&stops, Some((24.8592, 121.8233))), 3);
+    }
+
+    #[test]
+    fn hub_stop_center_tie_goes_to_earliest() {
+        // Two stops equidistant from the center -> earliest.
+        let stops = vec![
+            stop("a", 25.5, 121.0),
+            stop("b", 24.5, 121.0),
+        ];
+        assert_eq!(hub_stop(&stops, Some((25.0, 121.0))), 0);
+    }
+
+    #[test]
+    fn hub_stop_without_center_keeps_neighbor_rule() {
+        // No center: most neighbors wins (九份老街 with 2), not the earliest.
+        let stops = vec![
+            stop("淡水", 25.1727, 121.4377),
+            stop("九份老街", 25.108719, 121.8435077),
+            stop("九份住宿", 25.1081276, 121.8383274),
+            stop("金瓜石", 25.1087, 121.8885),
+        ];
+        assert_eq!(hub_stop(&stops, None), 1);
+    }
+
+    #[test]
+    fn hub_stop_without_center_all_zero_keeps_earliest() {
+        let stops = vec![
+            stop("home", 25.0800, 121.5700),
+            stop("mountain", 24.5000, 121.5300),
+            stop("town", 24.8590, 121.8230),
+        ];
+        assert_eq!(hub_stop(&stops, None), 0);
+    }
+
     #[test]
     fn candidate_minimap_falls_back_to_tight_bbox_without_stops() {
         use crate::model::DomesticCandidate;
         let with_coords = |lat: Option<f64>, lon: Option<f64>| Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "魚礁十五號".into(),
                 room_type: "四人房－附浴缸".into(),
@@ -2464,6 +3148,7 @@ mod tests {
         let plan = Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "95行館".into(),
                 room_type: "海景豪華雙人房".into(),
@@ -2521,11 +3206,48 @@ mod tests {
     }
 
     #[test]
+    fn price_note_renders_tax_basis_after_the_source() {
+        use crate::model::DomesticCandidate;
+        let mk = |basis: &str| Plan {
+            p4_status: "selecting".into(),
+            candidates: vec![DomesticCandidate {
+                ranking: Some(1),
+                id: "c1".into(),
+                hotel_name: "H".into(),
+                price_twd: 3300,
+                price_source: "Booking.com".into(),
+                price_checked_at: "2026-09-04".into(),
+                price_basis: basis.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // incl (zh) — the basis rides right after the source, before the read
+        // date: 「Booking.com 房價 · 含稅 · 2026-09-04 查價」.
+        let zh = render(&mk("incl"), "zh", None);
+        assert!(zh.contains("Booking.com 房價 · 含稅 · 2026-09-04 查價"), "{zh}");
+        // excl (en) — the checkout-added-taxes wording, same slot.
+        let en = render(&mk("excl"), "en", None);
+        assert!(
+            en.contains("Booking.com rate · excl. tax (taxes added at checkout) · checked 2026-09-04"),
+            "{en}"
+        );
+        // NULL and any dirty value are UNKNOWN — render nothing (an「口徑未知」
+        // chip would be layout noise; validate data tracks the gap).
+        for basis in ["", "weird"] {
+            let zh = render(&mk(basis), "zh", None);
+            assert!(!zh.contains("· 含稅"), "basis {basis:?} must render no basis chip: {zh}");
+            assert!(!zh.contains("未稅"), "basis {basis:?} must render no basis chip: {zh}");
+        }
+    }
+
+    #[test]
     fn missing_cancellation_policy_is_stated_not_left_silent() {
         use crate::model::DomesticCandidate;
         let mk = |until: &str| Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "H".into(),
                 price_twd: 3710,
@@ -2551,6 +3273,7 @@ mod tests {
         let mk = |tub: Option<i64>| Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "H".into(),
                 price_twd: 1600,
@@ -2635,6 +3358,35 @@ mod tests {
     }
 
     #[test]
+    fn all_unranked_candidates_render_no_section() {
+        use crate::model::DomesticCandidate;
+        for state in ["selecting", "booked", ""] {
+            let plan = Plan {
+                p4_status: state.into(),
+                candidates: vec![DomesticCandidate {
+                    id: "c1".into(),
+                    hotel_name: "不列民宿".into(),
+                    room_type: "海景雙人房".into(),
+                    price_twd: 2351,
+                    ranking: None,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            for lang in ["zh", "en"] {
+                let html = render(&plan, lang, None);
+                assert!(!html.contains("不列民宿"), "{state}/{lang}: {html}");
+                for marker in ["candidate-grid", "candidate-sub", "cand-reference", "candidate-ranking"] {
+                    assert!(!html.contains(marker), "{state}/{lang} {marker}: {html}");
+                }
+                for key in ["candidatesSelecting", "otherSeaViewRefs"] {
+                    assert!(!html.contains(&format!("<h2>{}</h2>", t(key, lang))), "{state}/{lang} {key}: {html}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn criteria_dates_render_plan_anchor_dates_with_weekday() {
         use crate::model::DomesticCandidate;
         let plan = Plan {
@@ -2660,7 +3412,7 @@ mod tests {
     }
 
     #[test]
-    fn no_ranking_means_no_comparison_block_but_count_still_shown() {
+    fn ranked_without_notes_has_no_notes_block_but_count_shown() {
         use crate::model::DomesticCandidate;
         let plan = Plan {
             p4_status: "selecting".into(),
@@ -2668,14 +3420,13 @@ mod tests {
                 id: "c1".into(),
                 hotel_name: "H".into(),
                 price_twd: 1600,
-                ranking: None,
+                ranking: Some(1),
                 notes: String::new(),
                 ..Default::default()
             }],
             ..Default::default()
         };
         let html = render(&plan, "zh", None);
-        assert!(!html.contains("candidate-ranking"), "{html}");
         assert!(html.contains("1 間比較中"), "{html}");
         // No notes → no notes block (nothing to compare yet).
         assert!(!html.contains("candidate-notes"), "{html}");
@@ -2713,6 +3464,7 @@ mod tests {
         let mk = |bf: i64| Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "H".into(),
                 price_twd: 3300,
@@ -2741,6 +3493,7 @@ mod tests {
         let plan = Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "H".into(),
                 price_twd: 3300,
@@ -2768,6 +3521,7 @@ mod tests {
         let plan = Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "海論".into(),
                 price_twd: 5200,
@@ -2776,6 +3530,7 @@ mod tests {
             ..Default::default()
         };
         let html = render(&plan, "zh", None);
+        assert!(html.contains("海論"), "the card itself renders");
         assert!(!html.contains("candidate-ratings"), "no empty rating row");
         assert!(!html.contains("candidate-note"), "no empty provenance row");
         assert!(!html.contains("candidate-size"), "no empty size span");
@@ -2787,6 +3542,7 @@ mod tests {
         let plan = Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "95".into(),
                 price_twd: 3300,
@@ -2819,6 +3575,7 @@ mod tests {
         let plan = Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "H".into(),
                 price_twd: 3300,
@@ -2863,6 +3620,7 @@ mod tests {
         let plan = Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "海論".into(),
                 room_type: "海景雙人房".into(),
@@ -2918,6 +3676,7 @@ mod tests {
         let plan = Plan {
             p4_status: "selecting".into(),
             candidates: vec![DomesticCandidate {
+                ranking: Some(1),
                 id: "c1".into(),
                 hotel_name: "CHLIV".into(),
                 room_type: "海景雙人房".into(),
@@ -2927,6 +3686,7 @@ mod tests {
             ..Default::default()
         };
         let html = render(&plan, "zh", None);
+        assert!(html.contains("CHLIV"), "the card itself renders");
         assert!(!html.contains("candidate-gallery"));
         assert!(!html.contains("candidate-link"));
     }

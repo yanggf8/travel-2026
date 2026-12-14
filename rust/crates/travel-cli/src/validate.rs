@@ -35,11 +35,256 @@ struct Issue {
     line: Option<usize>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Severity {
     Error,
     Warning,
     Info,
+}
+
+/// Trip-record in-text markers (spec §5 lint): the emoji/Chinese markers agents
+/// used to write into titles/notes before the record_* columns existed. English
+/// words ("visited"/"skipped") are deliberately NOT matched — they false-positive
+/// on legitimate English content (Fable#15). Keyword list is CODE (the allowed
+/// "keywords matched against data" class), never i18n chrome.
+pub(crate) fn record_marker_hits(text: &str) -> bool {
+    const MARKERS: &[&str] = &["✅", "⏭", "實際行程", "實際用餐", "未前往"];
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
+/// WARN when trip-record markers are still written as TEXT in itinerary
+/// content (titles, meal texts, route notes, session focus, activity notes).
+/// The record is data (record_status / record_note / record_summary_zh), not
+/// prose — the lint points at every row that should become a `record-*` call.
+async fn validate_record_markers(issues: &mut Vec<Issue>) {
+    const QUERY: &str = "\
+        SELECT 'activities.title' AS src, plan_id, day_number, session_type, title AS text \
+        FROM activities WHERE title IS NOT NULL \
+        UNION ALL SELECT 'activities.notes', plan_id, day_number, session_type, notes \
+        FROM activities WHERE notes IS NOT NULL \
+        UNION ALL SELECT 'session_meals.meal', plan_id, day_number, session_type, meal \
+        FROM session_meals WHERE meal IS NOT NULL \
+        UNION ALL SELECT 'day_route_segments.notes', plan_id, day_number, NULL, notes \
+        FROM day_route_segments WHERE notes IS NOT NULL \
+        UNION ALL SELECT 'timesofday.focus', plan_id, day_number, session_type, focus \
+        FROM timesofday WHERE focus IS NOT NULL \
+        UNION ALL SELECT 'timesofday.focus_zh', plan_id, day_number, session_type, focus_zh \
+        FROM timesofday WHERE focus_zh IS NOT NULL";
+    let Ok(conn) = db::connect_read().await else {
+        return; // no creds: the other checks already report the connection problem
+    };
+    let Ok(mut rows) = conn.query(QUERY, params![]).await else {
+        return; // record columns not migrated yet — nothing to lint against
+    };
+    let mut seen: Vec<(String, String, String, String)> = Vec::new();
+    while let Ok(Some(row)) = rows.next().await {
+        let src: String = row.get(0).unwrap_or_default();
+        let plan_id: String = row.get(1).unwrap_or_default();
+        let day: i64 = row.get(2).unwrap_or(0);
+        let session: Option<String> = row.get(3).ok().flatten();
+        let text: String = row.get(4).unwrap_or_default();
+        if record_marker_hits(&text) {
+            seen.push((src, plan_id, day.to_string(), session.unwrap_or_default()));
+        }
+    }
+    for (src, plan_id, day, session) in seen {
+        issues.push(Issue {
+            category: "record-markers".to_string(),
+            severity: Severity::Warning,
+            message: format!(
+                "{src} still carries an in-text trip-record marker (✅/⏭/實際行程/實際用餐/未前往) — \
+                 move it to the record columns (record-activity/record-meal/record-leg/record-session) \
+                 [plan {plan_id} day {day} {session}]"
+            ),
+            file: None,
+            line: None,
+        });
+    }
+}
+
+/// Audit H2 (data half): `validate data` rules over the trip-record columns
+/// (spec 2026-11-16-trip-record-design.md §4/§5). Row-level records
+/// (`record_status`) and session summary records (`record_summary_zh`, a
+/// complete record on its own) are both checked.
+/// - Rule 1 (ERROR): `record_status` must be NULL | 'done' | 'skipped'. The CLI
+///   guards its own writes with the `RecordStatus` enum; raw `db exec` does not,
+///   so the lint is the only net under the whole table family.
+/// - Rule 2 (NOT IMPLEMENTED, deliberately): `record_summary_zh` set on a
+///   session with no row-level records is NOT warned — spec §5 `record-session`
+///   writes the summary ALONE as a complete session-level record (with its own
+///   audit triad), so a summary without row statuses is valid data.
+/// - Rule 2b (WARN): a record — status row or summary — on a VARIANT day
+///   (`days.variant_of`): alternatives are not recorded (spec §5), so any such
+///   row is stray content.
+/// - Rule 3 (WARN): a record — status row or summary — whose day is dated after
+///   the destination-local today is future content marked as actual. The CLI
+///   refuses future days (record.rs); raw `db exec` does not. "Today" comes
+///   from the shared `record::destination_today` helper (spec K3#9) — never
+///   the UTC `today_iso`.
+async fn validate_record_columns(issues: &mut Vec<Issue>) {
+    let push = |issues: &mut Vec<Issue>, severity: Severity, message: String| {
+        issues.push(Issue {
+            category: "record-columns".to_string(),
+            severity,
+            message,
+            file: None,
+            line: None,
+        });
+    };
+    let Ok(conn) = db::connect_read().await else {
+        return; // no creds: the other checks already report the connection problem
+    };
+    let rows = match travel_db::repo::records::recorded_rows(&conn).await {
+        Ok(rows) => rows,
+        Err(e) if e.contains("no such column") => {
+            push(
+                issues,
+                Severity::Error,
+                format!(
+                    "cannot check record columns: record_status/record_note are missing — \
+                     run ./bin/travel db migrate ({e})"
+                ),
+            );
+            return;
+        }
+        Err(e) => {
+            push(issues, Severity::Error, format!("cannot check record columns: {e}"));
+            return;
+        }
+    };
+    // Rule 1 — illegal status values (pure rule, applies to every destination).
+    for message in invalid_record_status_lines(&rows) {
+        push(issues, Severity::Error, message);
+    }
+    // Rule 1b — records on variant days (spec §5: alternatives are not recorded).
+    for message in variant_recorded_lines(&rows) {
+        push(issues, Severity::Warning, message);
+    }
+    // Rule 3 — future-dated records, one destination-local today per destination
+    // (first-seen order keeps the report deterministic). A destination whose
+    // local today cannot be computed is an ERROR, not a silent skip — matches
+    // the fail-loud precedent of validate_booking_integrity.
+    let mut dest_order: Vec<String> = Vec::new();
+    for r in &rows {
+        if !dest_order.contains(&r.destination) {
+            dest_order.push(r.destination.clone());
+        }
+    }
+    for dest in &dest_order {
+        match crate::record::destination_today(&conn, dest).await {
+            Ok(today) => {
+                for message in future_recorded_lines(&rows, dest, &today) {
+                    push(issues, Severity::Warning, message);
+                }
+            }
+            Err(e) => push(
+                issues,
+                Severity::Error,
+                format!("cannot check future-dated records for destination {dest}: {e}"),
+            ),
+        }
+    }
+}
+
+/// Pure rule (audit H2, rule 1): every non-NULL `record_status` must be exactly
+/// 'done' or 'skipped' (case-sensitive — the CLI enum writes only these). One
+/// ERROR line per offending row, naming plan/day/session/row. Summary rows
+/// (`timesofday`, no `record_status`) are out of scope here.
+fn invalid_record_status_lines(rows: &[travel_db::repo::records::RecordLintRow]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.status.as_deref().is_some_and(|s| s != "done" && s != "skipped"))
+        .map(|r| {
+            record_row_at(r)
+                + &format!(
+                    ": {} 「{}」 has record_status '{}' — legal values are done | skipped | NULL \
+                     (fix the row, or clear it with travel clear-record)",
+                    r.table,
+                    r.row_text,
+                    r.status.as_deref().unwrap_or_default()
+                )
+        })
+        .collect()
+}
+
+/// Pure rule (audit H2, rule 3): a record dated after the destination-local
+/// `today` — row-level records AND session summaries (a summary alone is a
+/// complete record, spec §5) — is future content marked as actual: one WARN
+/// line per row. Only rows of `destination` are evaluated (each destination has
+/// its own local today). A row with no day date (missing/blank `days.date`)
+/// also warns: the date check cannot run on it, and a silent skip would hide it.
+fn future_recorded_lines(
+    rows: &[travel_db::repo::records::RecordLintRow],
+    destination: &str,
+    today: &str,
+) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.destination == destination)
+        .filter_map(|r| {
+            let at = record_row_at(r);
+            let date = r.date.as_deref().map(str::trim).filter(|d| !d.is_empty());
+            match date {
+                // Same comparison as record.rs's day guard: ISO string compare.
+                Some(date) if date > today => Some(format!(
+                    "{at}: {} is recorded but its day is dated {date}, after the \
+                     destination-local today {today} — records are for what already happened",
+                    record_what(r)
+                )),
+                None => Some(format!(
+                    "{at}: {} is recorded but its day has no date (no matching days row) \
+                     — cannot check that it is not in the future",
+                    record_what(r)
+                )),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Pure rule (audit H2, spec §5): a record — row-level status or session
+/// summary — sitting on a VARIANT day (`days.variant_of` set) cannot be an
+/// actual-trip record: alternatives are not recorded (`record-*` refuses them,
+/// spec §5), so any such row is stray content from raw `db exec`. One WARN line
+/// per row, naming plan/day/session/row and the variant_of link.
+fn variant_recorded_lines(rows: &[travel_db::repo::records::RecordLintRow]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.variant_of.is_some())
+        .map(|r| {
+            record_row_at(r)
+                + &format!(
+                    ": {} is recorded but day {} is a variant day (variant_of {}) — \
+                     alternatives are not recorded; clear the record or drop the variant day",
+                    record_what(r),
+                    r.day,
+                    r.variant_of.unwrap_or_default()
+                )
+        })
+        .collect()
+}
+
+/// The "what was recorded" clause shared by the record-column issue lines:
+/// `activities 「東福寺」` for row-level records, `session summary 「…」` for
+/// `timesofday.record_summary_zh` records.
+fn record_what(r: &travel_db::repo::records::RecordLintRow) -> String {
+    if r.is_summary {
+        format!("session summary 「{}」", r.row_text)
+    } else {
+        format!("{} 「{}」", r.table, r.row_text)
+    }
+}
+
+/// The `plan <id> (<dest>) day <n> <session>` locator shared by the
+/// record-column issue lines.
+fn record_row_at(r: &travel_db::repo::records::RecordLintRow) -> String {
+    format!(
+        "plan {} ({}) day {}{}",
+        r.plan_id,
+        r.destination,
+        r.day,
+        r.session
+            .as_deref()
+            .map(|s| format!(" {s}"))
+            .unwrap_or_default()
+    )
 }
 
 pub async fn run(mode: Mode) -> Result<(), String> {
@@ -66,10 +311,18 @@ pub async fn run(mode: Mode) -> Result<(), String> {
     validate_holiday_calendars(&mut issues).await;
     validate_omiyage(&mut issues).await;
     validate_domestic_accommodations(&mut issues).await;
+    validate_stay_placeholders(&mut issues).await;
+    validate_activity_geo(&mut issues).await;
     validate_clothing_tips(&mut issues).await;
+    validate_destination_timezones(&mut issues).await;
     validate_reference_tables(&mut issues).await;
     validate_booking_integrity(&mut issues).await;
+    validate_record_markers(&mut issues).await;
+    validate_record_columns(&mut issues).await;
     validate_day_variants(&mut issues).await;
+    validate_plan_documents(&mut issues).await;
+    validate_fit_booking(&mut issues).await;
+    validate_process_status_ladders(&mut issues).await;
 
     // Always-run: documentation ↔ code drift checks
     validate_completed_items(&mut issues);
@@ -94,6 +347,344 @@ pub async fn run(mode: Mode) -> Result<(), String> {
 
     emit_report(&issues);
     Ok(())
+}
+
+fn empty_timezone_warnings(rows: &[(String, Option<String>)]) -> Vec<String> {
+    rows.iter().filter(|(_, tz)| tz.as_deref().is_none_or(|tz| tz.trim().is_empty()))
+        .map(|(slug, _)| format!("{slug}: destination_config.timezone is empty"))
+        .collect()
+}
+
+async fn validate_destination_timezones(issues: &mut Vec<Issue>) {
+    let Ok(conn) = db::connect_read().await else { return; };
+    let mut rows = match conn.query("SELECT slug, timezone FROM destination_config", ()).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            issues.push(Issue { category: "destination-timezone".into(), severity: Severity::Error,
+                message: format!("failed to query destination_config.timezone: {e}"),
+                file: Some("turso:destination_config".into()), line: None });
+            return;
+        }
+    };
+    let mut timezones = Vec::new();
+    loop {
+        match rows.next().await {
+            Ok(Some(row)) => timezones.push((row.get::<String>(0).unwrap_or_default(), row.get::<Option<String>>(1).unwrap_or(None))),
+            Ok(None) => break,
+            Err(e) => {
+                issues.push(Issue { category: "destination-timezone".into(), severity: Severity::Error,
+                    message: format!("failed to read destination_config.timezone: {e}"),
+                    file: Some("turso:destination_config".into()), line: None });
+                return;
+            }
+        }
+    }
+    for message in empty_timezone_warnings(&timezones) {
+        issues.push(Issue { category: "destination-timezone".into(), severity: Severity::Warning,
+            message, file: Some("turso:destination_config".into()), line: None });
+    }
+}
+
+#[cfg(test)]
+mod timezone_tests {
+    use super::*;
+    #[test]
+    fn empty_timezone_warnings_include_slug_and_column() {
+        let got = empty_timezone_warnings(&[("kyoto_2026".into(), None), ("x".into(), Some("".into())), ("ok".into(), Some("Asia/Taipei".into()))]);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].contains("kyoto_2026") && got[0].contains("destination_config.timezone"));
+        assert!(got[1].contains("x") && got[1].contains("destination_config.timezone"));
+    }
+}
+
+#[cfg(test)]
+mod record_marker_tests {
+    use super::record_marker_hits;
+
+    #[test]
+    fn hits_emoji_and_chinese_markers() {
+        assert!(record_marker_hits("✅ 實際行程：東福寺"));
+        assert!(record_marker_hits("⏭ 未前往"));
+        assert!(record_marker_hits("中午 ✅ 實際用餐"));
+        assert!(record_marker_hits("未前往：京極スタンド"));
+    }
+
+    #[test]
+    fn english_words_do_not_hit() {
+        assert!(!record_marker_hits("visited Toji"));
+        assert!(!record_marker_hits("skipped"));
+        assert!(!record_marker_hits("Actual: ramen"));
+        assert!(!record_marker_hits(""));
+    }
+}
+
+/// One text location scanned by the stay-placeholder lint (A3): a route-segment
+/// endpoint or an activity title, with the plan+destination's P4 status.
+#[derive(Debug, Clone)]
+pub(crate) struct StayPlaceholderRow {
+    pub src: &'static str,
+    pub plan_id: String,
+    pub day: i64,
+    pub session: Option<String>,
+    pub text: String,
+    /// P4 (process_4_accommodation) status; empty when the plan has no P4 row.
+    pub p4_status: String,
+}
+
+/// Stay-placeholder keywords (A3): the undecided-stay markers the convention
+/// (routing.md 國內行程) writes into overnight endpoints/titles while the stay
+/// is NOT yet decided. Keyword list is CODE (the allowed "keywords matched
+/// against data" class), same as [`record_marker_hits`].
+pub(crate) fn stay_placeholder_hits(text: &str) -> bool {
+    const MARKERS: &[&str] = &["住宿待定", "住宿未定"];
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
+/// Pure rule behind the A3 WARN: only a plan whose P4 is booked/confirmed has a
+/// DECIDED stay — placeholder text there is stale (the booked pin renders
+/// beside the 頭城（住宿待定） stop). selecting/pending/no-P4 rows are the
+/// convention working as intended and emit nothing.
+pub(crate) fn stay_placeholder_lines(rows: &[StayPlaceholderRow]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| {
+            matches!(r.p4_status.as_str(), "booked" | "confirmed") && stay_placeholder_hits(&r.text)
+        })
+        .map(|r| {
+            format!(
+                "{src} still carries a stay placeholder (住宿待定/住宿未定) but P4 \
+                 (process_4_accommodation) is {p4} — the stay is decided; replace the \
+                 placeholder with the booked stay (set-route-segment / derive-routes for \
+                 segment endpoints, update-activity for activity titles) \
+                 [plan {plan} day {day} {session}]",
+                src = r.src,
+                p4 = r.p4_status,
+                plan = r.plan_id,
+                day = r.day,
+                session = r.session.as_deref().unwrap_or("-")
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod stay_placeholder_tests {
+    use super::*;
+
+    fn row(src: &'static str, text: &str, p4: &str) -> StayPlaceholderRow {
+        StayPlaceholderRow {
+            src,
+            plan_id: "zz-test-plan".into(),
+            day: 2,
+            session: None,
+            text: text.into(),
+            p4_status: p4.into(),
+        }
+    }
+
+    #[test]
+    fn hits_both_placeholder_markers_not_plain_stay_words() {
+        assert!(stay_placeholder_hits("頭城（住宿待定）"));
+        assert!(stay_placeholder_hits("抵達頭城（住宿未定，也可能當天回）"));
+        // A booked/normal stay mention is NOT a placeholder.
+        assert!(!stay_placeholder_hits("住宿：晏京"));
+        assert!(!stay_placeholder_hits("入住頭城飯店"));
+        assert!(!stay_placeholder_hits(""));
+    }
+
+    #[test]
+    fn warns_only_when_p4_is_booked_or_confirmed() {
+        let hit = |p4: &str| {
+            stay_placeholder_lines(&[row("day_route_segments.to_place", "頭城（住宿待定）", p4)]).len()
+        };
+        assert_eq!(hit("booked"), 1, "booked → WARN");
+        assert_eq!(hit("confirmed"), 1, "confirmed counts as booked");
+        assert_eq!(hit("selecting"), 0, "undecided stay → the convention, not a defect");
+        assert_eq!(hit("pending"), 0);
+        assert_eq!(hit(""), 0, "no P4 row yet → nothing to compare");
+    }
+
+    #[test]
+    fn message_names_location_and_fix_commands() {
+        let mut r = row("activities.title", "抵達頭城（住宿未定，也可能當天回）", "booked");
+        r.session = Some("afternoon".into());
+        let lines = stay_placeholder_lines(&[r]);
+        assert_eq!(lines.len(), 1);
+        let m = &lines[0];
+        assert!(m.contains("activities.title"), "{m}");
+        assert!(m.contains("zz-test-plan") && m.contains("day 2") && m.contains("afternoon"), "{m}");
+        assert!(m.contains("set-route-segment") && m.contains("update-activity"), "{m}");
+        // A non-placeholder text on a booked plan emits nothing.
+        assert!(stay_placeholder_lines(&[row("day_route_segments.from_place", "頭城", "booked")]).is_empty());
+    }
+}
+
+/// One domestic_accommodations row as seen by the price-basis lints (spec §3):
+/// destination + id + hotel + ranking + price_source + price_basis.
+#[derive(Debug, Clone)]
+pub(crate) struct AccommodationBasisRow {
+    pub destination: String,
+    pub id: String,
+    pub hotel: String,
+    pub ranking: Option<i64>,
+    pub price_source: Option<String>,
+    pub price_basis: Option<String>,
+}
+
+/// Pure rule: a basis value that is neither NULL nor incl/excl is dirty (the
+/// column has no CHECK — raw `db exec` or old code can write junk). One WARN
+/// per dirty row, naming the id and the value.
+pub(crate) fn invalid_basis_line(r: &AccommodationBasisRow) -> Option<String> {
+    match r.price_basis.as_deref() {
+        None => None,
+        Some("incl") | Some("excl") => None,
+        Some(v) => Some(format!(
+            "{dest}/{hotel} ({id}) price_basis '{v}' is not incl or excl — the column takes only \
+             incl (含稅) / excl (未稅); fix via update-accommodation --id {id} --price-basis incl|excl|clear",
+            dest = r.destination,
+            hotel = r.hotel,
+            id = r.id
+        )),
+    }
+}
+
+/// Pure rule: an INFO nudge for a RANKED row that publishes a price_source with
+/// no basis — unranked rows are 淘汰列 that nobody compares, so they stay quiet.
+pub(crate) fn missing_basis_info(r: &AccommodationBasisRow) -> Option<String> {
+    if r.ranking.is_some()
+        && r.price_basis.is_none()
+        && r.price_source.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        Some(format!(
+            "{dest}/{hotel} ({id}) has a price_source but no price_basis (incl=含稅 / excl=未稅) — \
+             set via update-accommodation --id {id} --price-basis incl|excl",
+            dest = r.destination,
+            hotel = r.hotel,
+            id = r.id
+        ))
+    } else {
+        None
+    }
+}
+
+/// Pure rule behind the mix WARN: within ONE destination's RANKED candidates,
+/// both incl and excl bases present means the ranking compares apples to
+/// oranges (Booking 含稅 vs Agoda 未稅). NULL/dirty bases do not count toward
+/// the mix (dirty gets its own WARN; NULL is 未確認, tracked by the INFO).
+pub(crate) fn basis_mix_issue(dest: &str, rows: &[AccommodationBasisRow]) -> Option<String> {
+    let incl: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.ranking.is_some() && r.price_basis.as_deref() == Some("incl"))
+        .map(|r| r.id.as_str())
+        .collect();
+    let excl: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.ranking.is_some() && r.price_basis.as_deref() == Some("excl"))
+        .map(|r| r.id.as_str())
+        .collect();
+    if incl.is_empty() || excl.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{dest} 排序中的候選混用價格口徑：含稅 {n} 列（{incl}）、未稅 {m} 列（{excl}）— \
+         排序比較不可信，請換算或補查同口徑價格",
+        n = incl.len(),
+        incl = incl.join(", "),
+        m = excl.len(),
+        excl = excl.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod price_basis_validate_tests {
+    use super::*;
+
+    fn row(dest: &str, id: &str, ranking: Option<i64>, source: Option<&str>, basis: Option<&str>) -> AccommodationBasisRow {
+        AccommodationBasisRow {
+            destination: dest.into(),
+            id: id.into(),
+            hotel: format!("H-{id}"),
+            ranking,
+            price_source: source.map(str::to_string),
+            price_basis: basis.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn mix_warns_when_one_destination_ranks_both_bases() {
+        let rows = vec![
+            row("ne_coast", "a1", Some(1), Some("Booking.com"), Some("incl")),
+            row("ne_coast", "a2", Some(2), Some("Agoda"), Some("excl")),
+        ];
+        let msg = basis_mix_issue("ne_coast", &rows).expect("mixed ranked bases → WARN");
+        assert!(msg.contains("ne_coast") && msg.contains("含稅 1 列") && msg.contains("未稅 1 列"), "{msg}");
+        assert!(msg.contains("a1") && msg.contains("a2"), "ids listed: {msg}");
+        assert!(msg.contains("排序比較不可信"), "{msg}");
+    }
+
+    #[test]
+    fn single_basis_no_mix() {
+        let rows = vec![
+            row("ne_coast", "a1", Some(1), Some("Booking.com"), Some("incl")),
+            row("ne_coast", "a2", Some(2), Some("Booking.com"), Some("incl")),
+        ];
+        assert!(basis_mix_issue("ne_coast", &rows).is_none());
+    }
+
+    #[test]
+    fn unranked_null_and_dirty_rows_do_not_count_toward_the_mix() {
+        // Unranked excl next to ranked incl → not a comparison, no WARN.
+        let unranked = vec![
+            row("d", "a1", Some(1), None, Some("incl")),
+            row("d", "a2", None, None, Some("excl")),
+        ];
+        assert!(basis_mix_issue("d", &unranked).is_none());
+        // NULL basis is 未確認, not a side of the mix.
+        let nulls = vec![
+            row("d", "a1", Some(1), None, Some("incl")),
+            row("d", "a2", Some(2), None, None),
+        ];
+        assert!(basis_mix_issue("d", &nulls).is_none());
+        // Dirty value gets its own WARN, never the mix.
+        let dirty = vec![
+            row("d", "a1", Some(1), None, Some("incl")),
+            row("d", "a2", Some(2), None, Some("weird")),
+        ];
+        assert!(basis_mix_issue("d", &dirty).is_none());
+        assert!(invalid_basis_line(&dirty[1]).is_some());
+    }
+
+    #[test]
+    fn destinations_do_not_leak_into_each_other() {
+        // Same ids shape across two dests, each single-basis → no WARN per dest.
+        let ne = vec![row("ne_coast", "a1", Some(1), None, Some("incl"))];
+        let jf = vec![row("jiufen", "j1", Some(1), None, Some("excl"))];
+        assert!(basis_mix_issue("ne_coast", &ne).is_none());
+        assert!(basis_mix_issue("jiufen", &jf).is_none());
+    }
+
+    #[test]
+    fn invalid_basis_names_id_and_value() {
+        assert!(invalid_basis_line(&row("d", "x9", Some(1), Some("Booking.com"), Some("tax-free")))
+            .unwrap()
+            .contains("price_basis 'tax-free' is not incl or excl"));
+        // Legal values and NULL pass.
+        assert!(invalid_basis_line(&row("d", "x9", None, None, Some("incl"))).is_none());
+        assert!(invalid_basis_line(&row("d", "x9", None, None, Some("excl"))).is_none());
+        assert!(invalid_basis_line(&row("d", "x9", None, None, None)).is_none());
+    }
+
+    #[test]
+    fn missing_basis_info_only_for_ranked_rows_with_a_source() {
+        // Ranked + source + no basis → INFO naming the fix.
+        let msg = missing_basis_info(&row("ne_coast", "a1", Some(1), Some("Booking.com"), None)).unwrap();
+        assert!(msg.contains("update-accommodation --id a1 --price-basis"), "{msg}");
+        // Unranked → quiet (淘汰列不比價).
+        assert!(missing_basis_info(&row("d", "a2", None, Some("Booking.com"), None)).is_none());
+        // Ranked but no source → nothing published, quiet.
+        assert!(missing_basis_info(&row("d", "a3", Some(1), None, None)).is_none());
+        // Ranked + source + basis already set → quiet.
+        assert!(missing_basis_info(&row("d", "a4", Some(1), Some("Agoda"), Some("excl"))).is_none());
+    }
 }
 
 /// [bookings] drift between the plans' normalized tables and `bookings_current`
@@ -277,24 +868,6 @@ async fn validate_map_links_all_plans(issues: &mut Vec<Issue>) {
                 category: "map-links".to_string(),
                 severity: Severity::Error,
                 message: format!("{message} (day {day})"),
-                file: Some(format!("plan:{plan_id}")),
-                line: None,
-            });
-        }
-        // Reservation gate (advisory, not pass/fail): sit-down restaurants not yet
-        // enrolled in the booking ledger. One concise actionable line per plan —
-        // self-clears as each is booked. Keeps doctor's error/warning counts clean.
-        let unbooked = crate::validate_itinerary::unbooked_reservations(&plan_id).await;
-        if !unbooked.is_empty() {
-            let days: Vec<String> = unbooked.iter().map(|(d, _)| format!("day {d}")).collect();
-            issues.push(Issue {
-                category: "reservations".to_string(),
-                severity: Severity::Info,
-                message: format!(
-                    "{} restaurant(s) may need a reservation, not yet tracked ({}). Enroll: add-activity + set-activity-booking … pending; walk-in spots can be left as-is.",
-                    unbooked.len(),
-                    days.join(", ")
-                ),
                 file: Some(format!("plan:{plan_id}")),
                 line: None,
             });
@@ -1572,7 +2145,33 @@ async fn validate_clothing_tips(issues: &mut Vec<Issue>) {
              add bands via travel set-clothing-tip"
                 .to_string(),
         ),
-        Ok(_) => {}
+        // Bands exist: the weather overview's packing summary (要帶的衣物) counts
+        // the bands' items — none anywhere means that summary never shows.
+        Ok(_) => match travel_db::repo::clothing_tips::item_count(&conn).await {
+            Ok(0) => issues.push(Issue {
+                category: "clothing-tips".to_string(),
+                severity: Severity::Info,
+                message: "no clothing band has items — the weather overview shows no packing \
+                          summary; add them via travel set-clothing-tip --item \"<zh>|<en>\""
+                    .to_string(),
+                file: Some("turso:clothing_tip_items".to_string()),
+                line: None,
+            }),
+            Ok(_) => {}
+            Err(e) if e.contains("no such table") => warn(
+                issues,
+                "clothing_tip_items table missing — run ./bin/travel db migrate (the dashboard \
+                 fails to load plans until it exists)"
+                    .to_string(),
+            ),
+            Err(e) => issues.push(Issue {
+                category: "clothing-tips".to_string(),
+                severity: Severity::Error,
+                message: format!("failed to query clothing_tip_items: {e}"),
+                file: Some("turso:clothing_tip_items".to_string()),
+                line: None,
+            }),
+        },
         Err(e) if e.contains("no such table") => warn(
             issues,
             "clothing_tips table missing — run ./bin/travel db migrate, then add bands via travel set-clothing-tip"
@@ -1605,7 +2204,7 @@ async fn validate_domestic_accommodations(issues: &mut Vec<Issue>) {
         .query(
             "SELECT id, destination, hotel_name, image_url, booking_url, price_source, price_checked_at, \
              CAST(julianday('now') - julianday(price_checked_at) AS INTEGER) AS price_age_days, \
-             ranking, notes \
+             ranking, notes, price_basis \
              FROM domestic_accommodations ORDER BY destination, id",
             (),
         )
@@ -1615,6 +2214,20 @@ async fn validate_domestic_accommodations(issues: &mut Vec<Issue>) {
         Err(err) => {
             // Table may not exist on a pre-migrate DB — not a data error.
             if err.to_string().contains("no such table") {
+                return;
+            }
+            if err.to_string().contains("no such column") {
+                // price_basis is new (2026-11-19); a pre-migrate DB has no column.
+                issues.push(Issue {
+                    category: "domestic-accommodations".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "cannot check domestic_accommodations price basis: column missing — \
+                         run ./bin/travel db migrate ({err})"
+                    ),
+                    file: Some("turso:domestic_accommodations".to_string()),
+                    line: None,
+                });
                 return;
             }
             issues.push(Issue {
@@ -1629,6 +2242,7 @@ async fn validate_domestic_accommodations(issues: &mut Vec<Issue>) {
     };
 
     let mut stays: Vec<(String, String, String)> = Vec::new();
+    let mut basis_rows: Vec<AccommodationBasisRow> = Vec::new();
     while let Ok(Some(row)) = rows.next().await {
         let id: String = row.get(0).unwrap_or_default();
         let dest: String = row.get(1).unwrap_or_default();
@@ -1693,6 +2307,37 @@ async fn validate_domestic_accommodations(issues: &mut Vec<Issue>) {
         let price_source: Option<String> = row.get(5).ok();
         let price_checked: Option<String> = row.get(6).ok();
         let age_days: Option<i64> = row.get(7).ok();
+        // Price-basis lints (spec §3, 2026-11-19): the column has no CHECK, so
+        // dirty values get a WARN; a ranked row publishing a source with no
+        // basis gets an INFO nudge (unranked rows are 淘汰列, not compared).
+        let price_basis: Option<String> = row.get(10).ok();
+        let basis_row = AccommodationBasisRow {
+            destination: dest.clone(),
+            id: id.clone(),
+            hotel: hotel.clone(),
+            ranking,
+            price_source: price_source.clone(),
+            price_basis,
+        };
+        if let Some(message) = invalid_basis_line(&basis_row) {
+            issues.push(Issue {
+                category: "domestic-accommodations".to_string(),
+                severity: Severity::Warning,
+                message,
+                file: Some("turso:domestic_accommodations".to_string()),
+                line: None,
+            });
+        }
+        if let Some(message) = missing_basis_info(&basis_row) {
+            issues.push(Issue {
+                category: "domestic-accommodations".to_string(),
+                severity: Severity::Info,
+                message,
+                file: Some("turso:domestic_accommodations".to_string()),
+                line: None,
+            });
+        }
+        basis_rows.push(basis_row);
         if price_source.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             match (price_checked.as_deref(), age_days) {
                 (Some(c), Some(age)) if !c.trim().is_empty() && age > PRICE_STALE_DAYS => {
@@ -1721,6 +2366,29 @@ async fn validate_domestic_accommodations(issues: &mut Vec<Issue>) {
             }
         }
         stays.push((id, dest, hotel));
+    }
+
+    // Basis mix: one WARN per destination whose RANKED candidates carry BOTH
+    // incl and excl — the ranking then compares 含稅 vs 未稅 prices and cannot
+    // be trusted (the exact trap this column exists to catch).
+    let mut dest_order: Vec<String> = Vec::new();
+    for r in &basis_rows {
+        if !dest_order.contains(&r.destination) {
+            dest_order.push(r.destination.clone());
+        }
+    }
+    for dest in &dest_order {
+        let group: Vec<AccommodationBasisRow> =
+            basis_rows.iter().filter(|r| r.destination == *dest).cloned().collect();
+        if let Some(message) = basis_mix_issue(dest, &group) {
+            issues.push(Issue {
+                category: "domestic-accommodations".to_string(),
+                severity: Severity::Warning,
+                message,
+                file: Some("turso:domestic_accommodations".to_string()),
+                line: None,
+            });
+        }
     }
 
     // Gallery depth: one hero image per candidate is too little to choose from.
@@ -1775,6 +2443,396 @@ const GALLERY_MIN: i64 = 3;
 /// A published room rate older than this is flagged — OTA rates and "rooms left"
 /// move week to week, and the dashboard shows the date it was read.
 const PRICE_STALE_DAYS: i64 = 21;
+
+/// WARN when a plan whose P4 (process_4_accommodation) is booked/confirmed
+/// still carries an undecided-stay placeholder (住宿待定/住宿未定) in a route
+/// endpoint or activity title (spec §2 A3, 2026-11-19). While the stay is
+/// UNDECIDED the placeholder is the convention (routing.md 國內行程) — the lint
+/// only fires once the stay is decided, when `set-accommodation` adds the hotel
+/// pin and the placeholder text goes stale. One SELECT over the three text
+/// locations, joined to the plan+destination's P4 row; the rule itself lives in
+/// [`stay_placeholder_lines`].
+async fn validate_stay_placeholders(issues: &mut Vec<Issue>) {
+    let conn = match db::connect_read().await {
+        Ok(conn) => conn,
+        Err(err) => {
+            // A connection failure is never a pass: this check did not run.
+            issues.push(Issue {
+                category: "stay-placeholder".to_string(),
+                severity: Severity::Error,
+                message: format!("stay placeholder check could not connect: {err}"),
+                file: None,
+                line: None,
+            });
+            return;
+        }
+    };
+    let scanned = match travel_db::repo::stay_placeholders::scan(&conn).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|r| StayPlaceholderRow {
+                src: match r.src.as_str() {
+                    "day_route_segments.from_place" => "day_route_segments.from_place",
+                    "day_route_segments.to_place" => "day_route_segments.to_place",
+                    _ => "activities.title",
+                },
+                plan_id: r.plan_id,
+                day: r.day,
+                session: r.session,
+                text: r.text,
+                p4_status: r.p4_status,
+            })
+            .collect::<Vec<_>>(),
+        Err(err) => {
+            if let Some(message) = stay_scan_failure_message(&err) {
+                issues.push(Issue {
+                    category: "stay-placeholder".to_string(),
+                    severity: Severity::Error,
+                    message,
+                    file: None,
+                    line: None,
+                });
+            }
+            return;
+        }
+    };
+    for message in stay_placeholder_lines(&scanned) {
+        issues.push(Issue {
+            category: "stay-placeholder".to_string(),
+            severity: Severity::Warning,
+            message,
+            file: None,
+            line: None,
+        });
+    }
+}
+
+// ── activity geo / route via / requested_by lints (spec 2026-11-20 §5, §7.3) ──
+
+/// The requester keyword an activity title carried before `requested_by` existed.
+/// Keyword list is CODE (matched against data), like the stay markers.
+const REQUESTER_TITLE_KEYWORD: &str = "指定";
+/// `requested_by` length cap in characters (mirrors the CLI's 1–16 rule).
+const REQUESTED_BY_MAX_CHARS: usize = 16;
+
+fn hub_km(hub: Option<(f64, f64)>, lat: f64, lon: f64) -> Option<f64> {
+    hub.map(|h| crate::snapshot_maps::haversine_m(h, (lat, lon)) / 1000.0)
+}
+
+fn act_loc(r: &travel_db::repo::geo_lint::ActivityGeoRow) -> String {
+    format!("[plan {} day {} {}] 「{}」", r.plan_id, r.day, r.session, r.title)
+}
+
+/// Pure rule: activity pin sanity. ERROR on a half-set pair or an invalid
+/// coordinate (reuses `checks::validate_coords`), INFO beyond the hub gate
+/// (INFO — Japan trips legitimately carry Taiwan return-leg stops), INFO for two same-day activities pinned to the
+/// same point at 5 decimals.
+pub(crate) fn activity_geo_lines(
+    rows: &[travel_db::repo::geo_lint::ActivityGeoRow],
+) -> Vec<(Severity, String)> {
+    let mut out = Vec::new();
+    let mut by_point: std::collections::BTreeMap<(String, String, i64, String), Vec<String>> =
+        std::collections::BTreeMap::new();
+    for r in rows {
+        match (r.lat, r.lon) {
+            (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => out.push((
+                Severity::Error,
+                format!(
+                    "activity has only one of lat/lon set (lat={:?} lon={:?}) — set both with set-activity-geocode, or clear both {}",
+                    r.lat, r.lon, act_loc(r)
+                ),
+            )),
+            (Some(lat), Some(lon)) => match crate::checks::validate_coords(lat, lon) {
+                Err(e) => out.push((
+                    Severity::Error,
+                    format!("activity coordinates invalid ({e}) {}", act_loc(r)),
+                )),
+                Ok(_) => {
+                    if let Some(km) = hub_km(r.hub, lat, lon) {
+                        if km > crate::snapshot_maps::MAX_HUB_DISTANCE_KM {
+                            out.push((
+                                Severity::Info,
+                                format!(
+                                    "activity pin {lat},{lon} is far from the destination hub ({km:.0} km from {}; gate {:.0} km) — check the pin {}",
+                                    r.destination,
+                                    crate::snapshot_maps::MAX_HUB_DISTANCE_KM,
+                                    act_loc(r)
+                                ),
+                            ));
+                        }
+                    }
+                    by_point
+                        .entry((r.plan_id.clone(), r.destination.clone(), r.day, format!("{lat:.5},{lon:.5}")))
+                        .or_default()
+                        .push(r.title.clone());
+                }
+            },
+        }
+    }
+    for ((plan, _dest, day, pt), titles) in by_point {
+        if titles.len() > 1 {
+            out.push((
+                Severity::Info,
+                format!(
+                    "{} activities share the same pin {pt} [plan {plan} day {day}]: {}",
+                    titles.len(),
+                    titles.iter().map(|t| format!("「{t}」")).collect::<Vec<_>>().join("、")
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// Pure rule: `requested_by` hygiene. WARN over-long / multi-line (dirty
+/// `db exec` data); INFO a title still carrying 「指定」 with no `requested_by`.
+pub(crate) fn requested_by_lines(
+    rows: &[travel_db::repo::geo_lint::ActivityGeoRow],
+) -> Vec<(Severity, String)> {
+    let mut out = Vec::new();
+    for r in rows {
+        match &r.requested_by {
+            Some(v) => {
+                if v.chars().count() > REQUESTED_BY_MAX_CHARS || v.contains('\n') || v.contains('\r') {
+                    out.push((
+                        Severity::Warning,
+                        format!(
+                            "requested_by is longer than {REQUESTED_BY_MAX_CHARS} characters or contains a newline — fix with update-activity --requested-by <name> {}",
+                            act_loc(r)
+                        ),
+                    ));
+                }
+            }
+            None => {
+                // 指定席 = reserved seat (train ticket), not a requester.
+                if r.title.replace("指定席", "").contains(REQUESTER_TITLE_KEYWORD) {
+                    out.push((
+                        Severity::Info,
+                        format!(
+                            "title still carries 「{REQUESTER_TITLE_KEYWORD}」 but requested_by is empty — move it with update-activity --requested-by <name> {}",
+                            act_loc(r)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pure rule: stored via points. WARN a point whose segment row is gone
+/// (orphan, one line per segment) and a point beyond the hub gate.
+pub(crate) fn via_lines(rows: &[travel_db::repo::geo_lint::ViaGeoRow]) -> Vec<(Severity, String)> {
+    let mut out = Vec::new();
+    let mut orphans: std::collections::BTreeMap<(String, i64, i64), usize> = std::collections::BTreeMap::new();
+    for r in rows {
+        if !r.has_segment {
+            *orphans.entry((r.plan_id.clone(), r.day, r.sort_order)).or_default() += 1;
+        }
+        if let Some(km) = hub_km(r.hub, r.lat, r.lon) {
+            if km > crate::snapshot_maps::MAX_HUB_DISTANCE_KM {
+                out.push((
+                    Severity::Info,
+                    format!(
+                        "via point #{} {},{} is far from the destination hub ({km:.0} km from {}; gate {:.0} km) — check the pin [plan {} day {} segment {}]",
+                        r.via_order, r.lat, r.lon, r.destination,
+                        crate::snapshot_maps::MAX_HUB_DISTANCE_KM, r.plan_id, r.day, r.sort_order
+                    ),
+                ));
+            }
+        }
+    }
+    for ((plan, day, so), n) in orphans {
+        out.push((
+            Severity::Warning,
+            format!(
+                "{n} via point(s) have no matching day_route_segments row (orphan) [plan {plan} day {day} segment {so}] — clear with a segment rewrite or remove the rows"
+            ),
+        ));
+    }
+    out
+}
+
+async fn validate_activity_geo(issues: &mut Vec<Issue>) {
+    let fail = |issues: &mut Vec<Issue>, cat: &str, msg: String| {
+        issues.push(Issue {
+            category: cat.to_string(),
+            severity: Severity::Error,
+            message: msg,
+            file: None,
+            line: None,
+        });
+    };
+    let conn = match db::connect_read().await {
+        Ok(c) => c,
+        Err(err) => return fail(issues, "activity-geo", format!("activity geo check could not connect: {err}")),
+    };
+    let push = |issues: &mut Vec<Issue>, cat: &str, lines: Vec<(Severity, String)>| {
+        for (severity, message) in lines {
+            issues.push(Issue { category: cat.to_string(), severity, message, file: None, line: None });
+        }
+    };
+    // A pre-migrate DB (columns/table missing) is reported by the other checks.
+    match travel_db::repo::geo_lint::scan_activities(&conn, REQUESTER_TITLE_KEYWORD).await {
+        Ok(rows) => {
+            push(issues, "activity-geo", activity_geo_lines(&rows));
+            push(issues, "requested-by", requested_by_lines(&rows));
+        }
+        Err(e) if e.contains("no such column") || e.contains("no such table") => {}
+        Err(e) => fail(issues, "activity-geo", e),
+    }
+    match travel_db::repo::geo_lint::scan_via(&conn).await {
+        Ok(rows) => push(issues, "route-via", via_lines(&rows)),
+        Err(e) if e.contains("no such table") => {}
+        Err(e) => fail(issues, "route-via", e),
+    }
+}
+
+#[cfg(test)]
+mod geo_lint_tests {
+    use super::*;
+    use travel_db::repo::geo_lint::{ActivityGeoRow, ViaGeoRow};
+
+    const HUB: Option<(f64, f64)> = Some((24.86, 121.82)); // 頭城-ish
+
+    fn act(title: &str, lat: Option<f64>, lon: Option<f64>, rb: Option<&str>) -> ActivityGeoRow {
+        ActivityGeoRow {
+            plan_id: "p".into(),
+            destination: "d".into(),
+            day: 1,
+            session: "morning".into(),
+            title: title.into(),
+            lat,
+            lon,
+            requested_by: rb.map(|s| s.to_string()),
+            hub: HUB,
+        }
+    }
+    fn via(has_segment: bool, lat: f64, lon: f64) -> ViaGeoRow {
+        ViaGeoRow {
+            plan_id: "p".into(),
+            destination: "d".into(),
+            day: 2,
+            sort_order: 1,
+            via_order: 0,
+            lat,
+            lon,
+            has_segment,
+            hub: HUB,
+        }
+    }
+    fn sev(v: &[(Severity, String)], s: Severity) -> usize {
+        v.iter().filter(|(x, _)| *x == s).count()
+    }
+
+    #[test]
+    fn half_set_pair_is_error() {
+        let v = activity_geo_lines(&[act("a", Some(24.8), None, None), act("b", None, Some(121.8), None)]);
+        assert_eq!(sev(&v, Severity::Error), 2, "{v:?}");
+        assert!(activity_geo_lines(&[act("a", None, None, None)]).is_empty());
+    }
+
+    #[test]
+    fn invalid_coords_are_errors_incl_null_island() {
+        let v = activity_geo_lines(&[act("a", Some(95.0), Some(121.8), None), act("b", Some(0.0), Some(0.0), None)]);
+        assert_eq!(sev(&v, Severity::Error), 2, "{v:?}");
+        assert!(v[1].1.contains("null island"), "{v:?}");
+    }
+
+    #[test]
+    fn far_from_hub_warns_and_swapped_pair_is_caught() {
+        // swapped lat/lon of a Taiwan point lands in the Indian Ocean / far away
+        let v = activity_geo_lines(&[act("swap", Some(121.8), Some(24.8), None)]);
+        assert_eq!(sev(&v, Severity::Error), 1, "lat 121 is out of range: {v:?}");
+        let v = activity_geo_lines(&[act("far", Some(35.0), Some(139.7), None)]);
+        assert_eq!((sev(&v, Severity::Info), v.len()), (1, 1), "{v:?}");
+        assert!(v[0].1.contains("far from the destination hub") && !v[0].1.contains("swapped"), "{v:?}");
+        // inside the gate: silent; no hub: silent
+        assert!(activity_geo_lines(&[act("near", Some(24.9), Some(121.8), None)]).is_empty());
+        let mut r = act("nohub", Some(35.0), Some(139.7), None);
+        r.hub = None;
+        assert!(activity_geo_lines(&[r]).is_empty());
+    }
+
+    #[test]
+    fn same_day_identical_coords_is_info_but_other_day_is_not() {
+        let a = act("a", Some(24.90001), Some(121.80001), None);
+        let b = act("b", Some(24.90001), Some(121.80001), None);
+        let v = activity_geo_lines(&[a.clone(), b.clone()]);
+        assert_eq!((sev(&v, Severity::Info), v.len()), (1, 1), "{v:?}");
+        assert!(v[0].1.contains("share the same pin") && !v[0].1.contains("mis-pinned"), "{v:?}");
+        // 0.0001 deg apart (~11 m) is a different 5-decimal point.
+        let near = act("n", Some(24.90011), Some(121.80001), None);
+        assert!(activity_geo_lines(&[a.clone(), near]).is_empty());
+        let mut c = b;
+        c.day = 2;
+        assert!(activity_geo_lines(&[a, c]).is_empty());
+    }
+
+    #[test]
+    fn requested_by_length_and_newline_warn_cjk_counts_chars() {
+        let ok16 = "指".repeat(16);
+        let bad17 = "指".repeat(17);
+        assert!(requested_by_lines(&[act("a", None, None, Some(&ok16))]).is_empty());
+        let v = requested_by_lines(&[act("a", None, None, Some(&bad17)), act("b", None, None, Some("x\ny"))]);
+        assert_eq!(sev(&v, Severity::Warning), 2, "{v:?}");
+    }
+
+    #[test]
+    fn title_keyword_without_requested_by_is_info_only_when_null() {
+        let v = requested_by_lines(&[act("Ping 指定咖啡", None, None, None)]);
+        assert_eq!(sev(&v, Severity::Info), 1, "{v:?}");
+        assert!(v[0].1.contains("update-activity --requested-by"), "{v:?}");
+        assert!(requested_by_lines(&[act("Ping 指定咖啡", None, None, Some("Ping"))]).is_empty());
+        assert!(requested_by_lines(&[act("咖啡", None, None, None)]).is_empty());
+        assert!(requested_by_lines(&[act("HARUKA指定席", None, None, None)]).is_empty());
+    }
+
+    #[test]
+    fn via_orphan_and_far_points_warn() {
+        let v = via_lines(&[via(false, 24.9, 121.8), via(false, 24.91, 121.81), via(true, 24.9, 121.8)]);
+        assert_eq!((sev(&v, Severity::Warning), v.len()), (1, 1), "one line per orphan segment: {v:?}");
+        assert!(v[0].1.contains("2 via point(s)") && v[0].1.contains("orphan"), "{v:?}");
+        let v = via_lines(&[via(true, 35.0, 139.7)]);
+        assert_eq!((sev(&v, Severity::Info), v.len()), (1, 1), "{v:?}");
+        assert!(!v[0].1.contains("swapped"), "{v:?}");
+        assert!(via_lines(&[via(true, 24.9, 121.8)]).is_empty());
+    }
+}
+
+/// Pure rule for a failed A3 scan: ONLY an explicitly recognised missing-table
+/// error (a pre-migrate DB — the other checks report it) may skip silently
+/// (`None`); anything else (transient Turso error, bad row) is a validation
+/// ERROR so a truncated scan can never read as "no stale placeholders".
+pub(crate) fn stay_scan_failure_message(err: &str) -> Option<String> {
+    if err.contains("no such table") {
+        return None;
+    }
+    Some(format!("stay placeholder check could not complete: {err}"))
+}
+
+#[cfg(test)]
+mod stay_scan_failure_tests {
+    use super::stay_scan_failure_message;
+
+    #[test]
+    fn only_a_missing_table_skips_silently() {
+        assert!(stay_scan_failure_message("stay placeholder scan failed: SQL error: no such table: activities").is_none());
+    }
+
+    #[test]
+    fn any_other_failure_is_a_validation_error() {
+        for e in [
+            "stay placeholder scan failed: stream expired",
+            "stay placeholder scan row failed: connection reset",
+            "stay placeholder scan failed: no such column: x",
+        ] {
+            let m = stay_scan_failure_message(e).expect("must surface");
+            assert!(m.contains("could not complete") && m.contains(e), "{m}");
+        }
+    }
+}
 
 // --- DB check: reference tables ---
 
@@ -2015,16 +3073,22 @@ fn format_loc(r: &Issue) -> String {
 // ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PublishSeverity {
+pub(crate) enum PublishSeverity {
     Block,
     Warn,
     Info,
 }
 
-struct PublishIssue {
-    category: String,
-    severity: PublishSeverity,
-    message: String,
+pub(crate) struct PublishIssue {
+    pub(crate) category: String,
+    pub(crate) severity: PublishSeverity,
+    pub(crate) message: String,
+}
+
+impl PublishIssue {
+    pub(crate) fn is_block(&self) -> bool {
+        self.severity == PublishSeverity::Block
+    }
 }
 
 /// Run publish-readiness checks for one plan + destination. Exit 1 on any BLOCK.
@@ -2035,8 +3099,33 @@ async fn run_publish(plan_id: &str, dest_opt: Option<&str>) -> Result<(), String
 
     println!("Running publish-readiness validation for {plan_id} ({destination})...\n");
 
+    let issues = collect_publish_issues(&conn, plan_id, &destination).await?;
+
+    emit_publish_report(&issues);
+
+    let blockers = issues
+        .iter()
+        .filter(|i| i.severity == PublishSeverity::Block)
+        .count();
+    if blockers > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// The publish-readiness checks for one plan + (already resolved) destination,
+/// without printing. `validate publish` prints them; `set-process-status p5
+/// confirmed` refuses on any Block. A past plan keeps its `is_past` handling
+/// (no ZH/weather/content-depth checks).
+pub(crate) async fn collect_publish_issues(
+    conn: &libsql::Connection,
+    plan_id: &str,
+    destination: &str,
+) -> Result<Vec<PublishIssue>, String> {
+    let destination = destination.to_string();
+
     let today = crate::plans::today_iso_pub();
-    let lifecycle = read_lifecycle(&conn, plan_id, &destination).await?;
+    let lifecycle = read_lifecycle(conn, plan_id, &destination).await?;
     let is_past = lifecycle.as_deref() == Some("past");
     let check_zh_weather = !is_past;
 
@@ -2054,7 +3143,8 @@ async fn run_publish(plan_id: &str, dest_opt: Option<&str>) -> Result<(), String
 
     // Itinerary errors (BLOCK) — reuse validate-itinerary error path
     if day_count > 0 {
-        let errors = crate::validate_itinerary::error_messages(plan_id, dest_opt).await?;
+        let errors =
+            crate::validate_itinerary::error_messages(conn, plan_id, &destination).await?;
         for msg in errors {
             issues.push(PublishIssue {
                 category: "itinerary".to_string(),
@@ -2253,16 +3343,7 @@ async fn run_publish(plan_id: &str, dest_opt: Option<&str>) -> Result<(), String
         }
     }
 
-    emit_publish_report(&issues);
-
-    let blockers = issues
-        .iter()
-        .filter(|i| i.severity == PublishSeverity::Block)
-        .count();
-    if blockers > 0 {
-        std::process::exit(1);
-    }
-    Ok(())
+    Ok(issues)
 }
 
 async fn read_lifecycle(
@@ -2408,6 +3489,288 @@ fn variant_label_problems(at: &str, who: &str, en: Option<&str>, zh: Option<&str
                 out.push(format!("{at}: {who} variant_label_zh must be 1-16 chars"));
             }
         }
+    }
+    out
+}
+
+/// One `plan_documents` (plan_id, doc_key, sha256) row for the M2 data rule.
+#[derive(Debug, Clone)]
+struct PlanDocSha {
+    plan_id: String,
+    doc_key: String,
+    sha256: Option<String>,
+}
+
+/// The sha256 prefix length the voucher `?v=` link keys on: the worker's
+/// offline/dashboard voucher links are built as `?v=<sha256 first 12>` —
+/// `workers/trip-dashboard-rs/src/render/summary.rs` `document.sha256.get(..12)`
+/// — so a shorter hash yields no version key at all.
+const VOUCHER_SHA_KEY_LEN: usize = 12;
+
+/// Pure rule (audit M2, data half): WARN when a document's sha256 cannot give
+/// the voucher `?v=` link its 12-char key — the cached/local PDF then never
+/// carries a stable version key. Mirrors the worker exactly
+/// (`workers/trip-dashboard-rs/src/render/summary.rs`
+/// `document.sha256.get(..12)`): the trimmed sha must slice at byte 12
+/// (a non-ASCII char before that boundary makes the worker's `get` return
+/// None — no `?v=` at all) and the first 12 chars must be hex (only then can
+/// the value come from a real sha256). NULL/empty are warned too. One line per
+/// offending document.
+fn short_sha256_lines(docs: &[PlanDocSha]) -> Vec<String> {
+    docs.iter()
+        .filter_map(|d| {
+            // The worker slices the RAW value (`sha256.get(..12)`, no trim), so
+            // padding is judged as stored; only an all-blank value counts as empty.
+            let trimmed = d.sha256.as_deref().filter(|s| !s.trim().is_empty());
+            let problem = match trimmed {
+                Some(sha) if sha.len() < VOUCHER_SHA_KEY_LEN => {
+                    format!("'{sha}' ({} chars)", sha.len())
+                }
+                Some(sha) => match sha.get(..VOUCHER_SHA_KEY_LEN) {
+                    // Same byte-slice as the worker's `?v=` key build.
+                    None => format!(
+                        "'{sha}' — its first {VOUCHER_SHA_KEY_LEN} bytes do not end on a \
+                         character boundary (non-ASCII inside)"
+                    ),
+                    Some(key) if !key.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                        format!("'{sha}' — its first {VOUCHER_SHA_KEY_LEN} chars are not hex")
+                    }
+                    Some(_) => return None,
+                },
+                None if d.sha256.is_none() => "NULL".to_string(),
+                None => "empty".to_string(),
+            };
+            Some(format!(
+                "{} document {}: sha256 is {problem} — the voucher ?v= link keys on the \
+                 first {VOUCHER_SHA_KEY_LEN} hex chars, so this document's cached PDF never gets \
+                 a stable version; re-upload the document",
+                d.plan_id, d.doc_key
+            ))
+        })
+        .collect()
+}
+
+async fn validate_plan_documents(issues: &mut Vec<Issue>) {
+    let conn = match db::connect_read().await {
+        Ok(c) => c,
+        Err(e) => {
+            issues.push(Issue {
+                category: "plan-documents".to_string(),
+                severity: Severity::Error,
+                message: format!("cannot check plan documents: {e}"),
+                file: Some("turso:plan_documents".to_string()),
+                line: None,
+            });
+            return;
+        }
+    };
+    let result = async {
+        let mut rows = conn.query(
+            "SELECT pd.plan_id, pd.doc_key, pd.day_number, p.plan_id, \
+                    EXISTS(SELECT 1 FROM days d WHERE d.plan_id = pd.plan_id AND d.day_number = pd.day_number), \
+                    EXISTS(SELECT 1 FROM days d WHERE d.plan_id = pd.plan_id AND d.day_number = pd.day_number AND d.variant_of IS NULL) \
+             FROM plan_document_days pd \
+             LEFT JOIN plan_documents p ON p.plan_id = pd.plan_id AND p.doc_key = pd.doc_key \
+             ORDER BY pd.plan_id, pd.doc_key, pd.day_number",
+            (),
+        ).await.map_err(|e| format!("plan document day query failed: {e}"))?;
+        while let Some(row) = rows.next().await.map_err(|e| format!("plan document day row failed: {e}"))? {
+            let plan: String = row.get(0).map_err(|e| e.to_string())?;
+            let key: String = row.get(1).map_err(|e| e.to_string())?;
+            let day: i64 = row.get(2).map_err(|e| e.to_string())?;
+            let parent: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+            let day_exists: i64 = row.get(4).map_err(|e| e.to_string())?;
+            let trip_day_exists: i64 = row.get(5).map_err(|e| e.to_string())?;
+            let at = format!("{plan} document {key} day {day}");
+            if parent.is_none() {
+                issues.push(Issue {
+                    category: "plan-documents".to_string(),
+                    severity: Severity::Error,
+                    message: format!("{at}: day row has no parent plan_documents row"),
+                    file: Some("turso:plan_document_days".to_string()),
+                    line: None,
+                });
+            }
+            if day_exists == 0 || trip_day_exists == 0 {
+                issues.push(Issue {
+                    category: "plan-documents".to_string(),
+                    severity: Severity::Error,
+                    message: if day_exists == 0 {
+                        format!("{at}: referenced day does not exist")
+                    } else {
+                        format!("{at}: referenced day is a variant, not a trip day")
+                    },
+                    file: Some("turso:plan_document_days".to_string()),
+                    line: None,
+                });
+            }
+        }
+        // r2_key shape rule + audit M2 sha256 rule share ONE targeted SELECT
+        // through the travel-db repo reader (DAL boundary) — rules in Rust.
+        let docs = travel_db::repo::plan_documents::list_key_rows(&conn)
+            .await
+            .map_err(|e| format!("plan document key rows failed: {e}"))?;
+        for d in &docs {
+            let expected = format!("{}/doc-{}.pdf", d.plan_id, d.doc_key);
+            if d.r2_key != expected {
+                issues.push(Issue {
+                    category: "plan-documents".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "{} document {}: r2_key {:?} must be {:?}",
+                        d.plan_id, d.doc_key, d.r2_key, expected
+                    ),
+                    file: Some("turso:plan_documents".to_string()),
+                    line: None,
+                });
+            }
+        }
+        let sha_docs: Vec<PlanDocSha> = docs
+            .iter()
+            .map(|d| PlanDocSha {
+                plan_id: d.plan_id.clone(),
+                doc_key: d.doc_key.clone(),
+                sha256: d.sha256.clone(),
+            })
+            .collect();
+        for message in short_sha256_lines(&sha_docs) {
+            issues.push(Issue {
+                category: "plan-documents".to_string(),
+                severity: Severity::Warning,
+                message,
+                file: Some("turso:plan_documents".to_string()),
+                line: None,
+            });
+        }
+        Ok::<(), String>(())
+    }.await;
+    if let Err(message) = result {
+        issues.push(Issue {
+            category: "plan-documents".to_string(),
+            severity: Severity::Error,
+            message,
+            file: Some("turso:plan_documents".to_string()),
+            line: None,
+        });
+    }
+}
+
+/// `validate data`: the dashboard FIT section's booked framing must match the
+/// data (Warning). A plan booked through ingest-known (set-flight / set-hotel)
+/// has no plan_offer_selection, so unless one listed FIT carries the booked
+/// marker the page frames a booked trip as 優先評估，非已訂. Conversely a booked
+/// marker while P4 is not booked claims a booking that does not exist.
+/// A check that cannot run is an ERROR — a silent skip hides the drift.
+async fn validate_fit_booking(issues: &mut Vec<Issue>) {
+    let push = |issues: &mut Vec<Issue>, severity: Severity, message: String| {
+        issues.push(Issue {
+            category: "fit-offers".to_string(),
+            severity,
+            message,
+            file: Some("turso:plan_fit_offers".to_string()),
+            line: None,
+        })
+    };
+    let conn = match db::connect_read().await {
+        Ok(c) => c,
+        Err(e) => {
+            push(issues, Severity::Error, format!("cannot check FIT booked markers: {e}"));
+            return;
+        }
+    };
+    match travel_db::repo::plan_fit_offers::booking_states(&conn).await {
+        Ok(states) => {
+            for state in &states {
+                for message in fit_booking_warnings(state) {
+                    push(issues, Severity::Warning, message);
+                }
+            }
+        }
+        Err(e) if e.contains("no such column") => push(
+            issues,
+            Severity::Error,
+            format!(
+                "cannot check FIT booked markers: plan_fit_offers.booked is missing — \
+                 run ./bin/travel db migrate ({e})"
+            ),
+        ),
+        Err(e) => push(issues, Severity::Error, format!("cannot check FIT booked markers: {e}")),
+    }
+}
+
+/// `validate data`: every process row of a live plan must hold a status on its
+/// own ladder (cascade::status_machine — Anchor P1/P2, Booking P3_4/P3/P4,
+/// Itinerary P5). Off-ladder statuses and unknown process ids are Errors, so
+/// drift fails loud. A check that cannot run is an Error too.
+async fn validate_process_status_ladders(issues: &mut Vec<Issue>) {
+    let push = |issues: &mut Vec<Issue>, message: String| {
+        issues.push(Issue {
+            category: "process-status".to_string(),
+            severity: Severity::Error,
+            message,
+            file: Some("turso:process_statuses".to_string()),
+            line: None,
+        })
+    };
+    let conn = match db::connect_read().await {
+        Ok(c) => c,
+        Err(e) => {
+            push(issues, format!("cannot check process status ladders: {e}"));
+            return;
+        }
+    };
+    match travel_db::repo::process_statuses::list_live(&conn).await {
+        Ok(rows) => {
+            for row in &rows {
+                if let Some(message) = off_ladder_message(row) {
+                    push(issues, message);
+                }
+            }
+        }
+        Err(e) => push(issues, format!("cannot check process status ladders: {e}")),
+    }
+}
+
+/// Pure predicate behind `validate_process_status_ladders`.
+fn off_ladder_message(row: &travel_db::repo::process_statuses::ProcessStatusRow) -> Option<String> {
+    use crate::cascade::status_machine::{ladder, on_ladder};
+    let at = format!("{} / {} {}", row.plan_id, row.destination, row.process_id);
+    let l = match ladder(&row.process_id) {
+        Ok(l) => l,
+        Err(e) => return Some(format!("{at}: {e}")),
+    };
+    if on_ladder(l, &row.status) {
+        return None;
+    }
+    let shown = if row.status.is_empty() { "<empty>" } else { row.status.as_str() };
+    Some(format!(
+        "{at}: status {shown} is not on the {} ladder — move it with set-process-status",
+        l.name()
+    ))
+}
+
+/// Pure predicate behind `validate_fit_booking`: the warning lines for one
+/// plan+destination's FIT-list state.
+fn fit_booking_warnings(state: &travel_db::repo::plan_fit_offers::FitBookingState) -> Vec<String> {
+    let at = format!("{} / {}", state.plan_id, state.destination);
+    // `confirmed` is past `booked` on the ladder (the worker treats both as booked).
+    let p4_booked = matches!(state.p4_status.as_str(), "booked" | "confirmed");
+    let mut out = Vec::new();
+    if p4_booked && state.listed > 0 && state.booked == 0 && !state.selection_matches {
+        out.push(format!(
+            "{at}: FIT list present but no FIT is marked booked; the dashboard shows it as \
+             優先評估，非已訂 — run set-fit-offer <offer_id> --booked --plan-id {} --dest {}, \
+             or remove the stale FIT list",
+            state.plan_id, state.destination
+        ));
+    }
+    if state.booked > 0 && !p4_booked {
+        let p4 = if state.p4_status.is_empty() { "unset" } else { state.p4_status.as_str() };
+        out.push(format!(
+            "{at}: a FIT is marked booked but P4 (process_4_accommodation) is {p4} — \
+             run set-fit-offer <offer_id> --not-booked --plan-id {} --dest {}, or book P4",
+            state.plan_id, state.destination
+        ));
     }
     out
 }
@@ -2841,6 +4204,215 @@ pub fn validate_date_range(start: &str, end: &str) -> Result<u32, String> {
 // are unchanged (still byte-identical to the TS originals).
 
 #[cfg(test)]
+mod record_columns_tests {
+    use super::*;
+    use travel_db::repo::records::RecordLintRow;
+
+    fn rrow(
+        table: &str,
+        plan: &str,
+        dest: &str,
+        day: i64,
+        session: Option<&str>,
+        text: &str,
+        status: Option<&str>,
+        date: Option<&str>,
+    ) -> RecordLintRow {
+        RecordLintRow {
+            table: table.to_string(),
+            plan_id: plan.to_string(),
+            destination: dest.to_string(),
+            day,
+            session: session.map(str::to_string),
+            row_text: text.to_string(),
+            status: status.map(str::to_string),
+            // a status None in fixtures means a summary row (timesofday)
+            is_summary: status.is_none(),
+            date: date.map(str::to_string),
+            variant_of: None,
+        }
+    }
+
+    #[test]
+    fn off_ladder_record_status_values_error_with_full_row_identity() {
+        let rows = vec![
+            rrow("activities", "kyoto-nov-2026", "kyoto_nov_2026", 4, Some("morning"), "東福寺", Some("cancelled"), Some("2026-11-19")),
+            rrow("session_meals", "kyoto-nov-2026", "kyoto_nov_2026", 5, Some("noon"), "京極スタンド", Some("done but drifted"), None),
+            rrow("day_route_segments", "kyoto-nov-2026", "kyoto_nov_2026", 5, None, "東寺 → 京極スタンド", Some("DONE"), Some("2026-11-20")),
+        ];
+        let lines = invalid_record_status_lines(&rows);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        // every line names plan / day / session / row
+        assert!(lines[0].contains("kyoto-nov-2026") && lines[0].contains("day 4") && lines[0].contains("morning"));
+        assert!(lines[0].contains("activities") && lines[0].contains("東福寺") && lines[0].contains("'cancelled'"));
+        assert!(lines[1].contains("session_meals") && lines[1].contains("京極スタンド") && lines[1].contains("'done but drifted'"));
+        assert!(lines[2].contains("day_route_segments") && lines[2].contains("東寺 → 京極スタンド") && lines[2].contains("'DONE'"));
+    }
+
+    #[test]
+    fn done_and_skipped_are_the_only_legal_non_null_statuses() {
+        let rows = vec![
+            rrow("activities", "p", "d", 1, Some("morning"), "東寺", Some("done"), Some("2026-11-01")),
+            rrow("session_meals", "p", "d", 1, Some("noon"), "蕎麥", Some("skipped"), None),
+            rrow("day_route_segments", "p", "d", 2, None, "A → B", Some("done"), Some("2026-11-02")),
+        ];
+        assert!(invalid_record_status_lines(&rows).is_empty());
+    }
+
+    #[test]
+    fn future_recorded_days_warn_but_today_and_past_do_not() {
+        let rows = vec![
+            rrow("activities", "kyoto-nov-2026", "kyoto_nov_2026", 4, Some("morning"), "東福寺", Some("done"), Some("2026-11-19")),
+            rrow("day_route_segments", "kyoto-nov-2026", "kyoto_nov_2026", 5, None, "A → B", Some("skipped"), Some("2026-11-18")),
+            rrow("session_meals", "kyoto-nov-2026", "kyoto_nov_2026", 3, Some("noon"), "丼", Some("done"), Some("2026-11-17")),
+        ];
+        let lines = future_recorded_lines(&rows, "kyoto_nov_2026", "2026-11-18");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("day 4") && lines[0].contains("morning") && lines[0].contains("2026-11-19"));
+        assert!(lines[0].contains("after the destination-local today 2026-11-18"));
+    }
+
+    #[test]
+    fn future_rule_is_scoped_to_the_named_destination() {
+        let rows = vec![
+            rrow("activities", "p", "kyoto_nov_2026", 4, Some("morning"), "東福寺", Some("done"), Some("2026-11-19")),
+            rrow("activities", "p", "taipei_2026", 1, Some("morning"), "故宮", Some("done"), Some("2026-11-19")),
+        ];
+        let lines = future_recorded_lines(&rows, "taipei_2026", "2026-11-18");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("taipei_2026") && lines[0].contains("故宮"));
+    }
+
+    #[test]
+    fn recorded_row_without_a_day_date_warns_it_cannot_be_date_checked() {
+        let rows = vec![
+            rrow("activities", "p", "d", 9, Some("evening"), "夜訪", Some("done"), None),
+            rrow("activities", "p", "d", 10, Some("morning"), "早市", Some("skipped"), Some("")),
+        ];
+        let lines = future_recorded_lines(&rows, "d", "2026-11-18");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("day 9") && lines[0].contains("no date"));
+        assert!(lines[1].contains("day 10") && lines[1].contains("no date"));
+    }
+
+    // Round 2 (K3.1 review #1): a session summary (timesofday.record_summary_zh,
+    // a complete record on its own — spec §5 record-session) on a future day is
+    // future content marked as actual and must WARN like any recorded row.
+    #[test]
+    fn session_summary_on_a_future_day_warns() {
+        let rows = vec![
+            rrow("timesofday", "kyoto-nov-2026", "kyoto_nov_2026", 6, Some("morning"),
+                 "人多到走不動，改成先去南禪寺", None, Some("2026-11-20")),
+            rrow("timesofday", "kyoto-nov-2026", "kyoto_nov_2026", 5, Some("evening"),
+                 "夜訪當天結束得早", None, Some("2026-11-19")),
+        ];
+        let lines = future_recorded_lines(&rows, "kyoto_nov_2026", "2026-11-19");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("day 6") && lines[0].contains("morning"));
+        assert!(lines[0].contains("session summary") && lines[0].contains("人多到走不動"));
+        assert!(lines[0].contains("2026-11-20") && lines[0].contains("2026-11-19"));
+    }
+
+    // Round 2 (K3.1 review #3): spec §5 — alternatives (variant days) are not
+    // recorded; a done/skipped row OR a summary on a variant day is a WARN.
+    #[test]
+    fn recorded_row_or_summary_on_a_variant_day_warns() {
+        let mut status_row = rrow(
+            "activities", "kyoto-nov-2026", "kyoto_nov_2026", 5, Some("morning"),
+            "雨備上常寂光寺", Some("done"), Some("2026-11-16"),
+        );
+        status_row.variant_of = Some(3);
+        let mut summary_row = rrow(
+            "timesofday", "kyoto-nov-2026", "kyoto_nov_2026", 5, Some("noon"),
+            "當天中午下雨，改成博物館", None, Some("2026-11-16"),
+        );
+        summary_row.variant_of = Some(3);
+        let main_day_row = rrow(
+            "activities", "kyoto-nov-2026", "kyoto_nov_2026", 3, Some("morning"),
+            "東寺", Some("done"), Some("2026-11-14"),
+        ); // variant_of stays None — a real trip day, no warning
+        let lines = variant_recorded_lines(&[status_row, summary_row, main_day_row]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("day 5") && lines[0].contains("morning"));
+        assert!(lines[0].contains("雨備上常寂光寺") && lines[0].contains("variant_of 3"));
+        assert!(lines[1].contains("day 5") && lines[1].contains("noon"));
+        assert!(lines[1].contains("session summary") && lines[1].contains("當天中午下雨"));
+    }
+}
+
+#[cfg(test)]
+mod plan_document_sha_tests {
+    use super::*;
+
+    fn doc(plan: &str, key: &str, sha: Option<&str>) -> PlanDocSha {
+        PlanDocSha {
+            plan_id: plan.to_string(),
+            doc_key: key.to_string(),
+            sha256: sha.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn null_empty_and_short_sha256_warn() {
+        let docs = vec![
+            doc("kyoto-nov-2026", "doc-flight", None),
+            doc("kyoto-nov-2026", "doc-hotel", Some("")),
+            doc("okinawa-2026", "doc-tour", Some("abc12345678")),
+        ];
+        let lines = short_sha256_lines(&docs);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("kyoto-nov-2026") && lines[0].contains("doc-flight") && lines[0].contains("NULL"));
+        assert!(lines[1].contains("doc-hotel") && lines[1].contains("empty"));
+        assert!(lines[2].contains("okinawa-2026") && lines[2].contains("doc-tour") && lines[2].contains("abc12345678"));
+        assert!(lines.iter().all(|l| l.contains("12")));
+    }
+
+    #[test]
+    fn twelve_char_sha_is_the_minimum_key() {
+        let docs = vec![
+            doc("p", "d1", Some("0123456789ab")),
+            doc("p", "d2", Some("0123456789abcdef0123456789abcdef")),
+        ];
+        assert!(short_sha256_lines(&docs).is_empty());
+    }
+
+    #[test]
+    fn padded_sha_warns_because_the_worker_slices_the_raw_value() {
+        // " 0123456789ab " → the worker's get(..12) is " 0123456789a" (not hex).
+        let docs = vec![doc("p", "d3", Some(" 0123456789ab "))];
+        assert_eq!(short_sha256_lines(&docs).len(), 1);
+    }
+
+    // Round 2 (K3.1 review #2): match the worker's `sha256.get(..12)` exactly.
+    // "01234567890é" is 12 chars / 13 bytes — byte 12 is inside the é, so the
+    // worker's get(..12) returns None and the voucher link gets NO ?v= key; the
+    // old `len() < 12` check stayed silent about it.
+    #[test]
+    fn non_ascii_sha_13_bytes_long_warns_though_len_is_13() {
+        let docs = vec![doc("kyoto-nov-2026", "doc-flight", Some("01234567890é"))];
+        let lines = short_sha256_lines(&docs);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("kyoto-nov-2026") && lines[0].contains("doc-flight"));
+        assert!(lines[0].contains("01234567890é"));
+    }
+
+    // Round 2 (K3.1 review #2): the ?v= key must be hex — a non-hex 12+ char
+    // string slices fine but can never come from a real sha256.
+    #[test]
+    fn non_hex_sha_warns_even_when_12_chars_are_sliceable() {
+        let docs = vec![
+            doc("p", "d1", Some("zzzzzzzzzzzzzzzz")), // sliceable, not hex
+            doc("p", "d2", Some("ABCDEF0123456789")), // uppercase hex is still hex
+            doc("p", "d3", Some("01234567890z")), // 12 chars, 12 bytes, one non-hex char
+        ];
+        let lines = short_sha256_lines(&docs);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("d1") && lines[0].contains("not hex"));
+        assert!(lines[1].contains("d3") && lines[1].contains("not hex"));
+    }
+}
+
+#[cfg(test)]
 mod okinawa_provenance_tests {
     use super::*;
 
@@ -2942,5 +4514,82 @@ mod date_range_tests {
             validate_date_range("", "2026-03-05"),
             Err("start date is required".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod fit_booking_tests {
+    use super::*;
+    use travel_db::repo::plan_fit_offers::FitBookingState;
+
+    fn state(p4: &str, listed: i64, booked: i64, selection_matches: bool) -> FitBookingState {
+        FitBookingState {
+            plan_id: "kyoto-nov-2026".into(),
+            destination: "kyoto_nov_2026".into(),
+            p4_status: p4.into(),
+            listed,
+            booked,
+            selection_matches,
+        }
+    }
+
+    fn ps_row(process_id: &str, status: &str) -> travel_db::repo::process_statuses::ProcessStatusRow {
+        travel_db::repo::process_statuses::ProcessStatusRow {
+            plan_id: "p".to_string(),
+            destination: "d".to_string(),
+            process_id: process_id.to_string(),
+            status: status.to_string(),
+        }
+    }
+
+    #[test]
+    fn off_ladder_statuses_are_flagged() {
+        assert!(off_ladder_message(&ps_row("process_5_daily_itinerary", "researched")).is_none());
+        assert!(off_ladder_message(&ps_row("process_4_accommodation", "cancelled")).is_none());
+        assert!(off_ladder_message(&ps_row("process_1_date_anchor", "confirmed")).is_none());
+        let m = off_ladder_message(&ps_row("process_5_daily_itinerary", "booked")).unwrap();
+        assert!(m.contains("not on the itinerary ladder"), "{m}");
+        let m = off_ladder_message(&ps_row("process_2_destination", "selecting")).unwrap();
+        assert!(m.contains("not on the anchor ladder"), "{m}");
+        assert!(off_ladder_message(&ps_row("process_3_transportation", "archived")).is_some());
+        assert!(off_ladder_message(&ps_row("process_3_transportation", "")).is_some());
+        let m = off_ladder_message(&ps_row("process_9_bogus", "pending")).unwrap();
+        assert!(m.contains("unknown process id"), "{m}");
+    }
+
+    #[test]
+    fn booked_p4_with_unmarked_fit_list_warns() {
+        let w = fit_booking_warnings(&state("booked", 1, 0, false));
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("no FIT is marked booked"), "{w:?}");
+        assert!(w[0].contains("優先評估，非已訂"), "{w:?}");
+        assert!(w[0].contains("--booked --plan-id kyoto-nov-2026 --dest kyoto_nov_2026"), "{w:?}");
+    }
+
+    #[test]
+    fn marker_or_matching_selection_satisfies_booked_p4() {
+        assert!(fit_booking_warnings(&state("booked", 2, 1, false)).is_empty());
+        assert!(fit_booking_warnings(&state("booked", 2, 0, true)).is_empty());
+        // A confirmed P4 is still booked: the marker is valid, its absence still warns.
+        assert!(fit_booking_warnings(&state("confirmed", 1, 1, false)).is_empty());
+        assert_eq!(fit_booking_warnings(&state("confirmed", 1, 0, false)).len(), 1);
+    }
+
+    #[test]
+    fn unbooked_p4_without_marker_is_fine() {
+        assert!(fit_booking_warnings(&state("selecting", 2, 0, false)).is_empty());
+        assert!(fit_booking_warnings(&state("", 2, 0, false)).is_empty());
+        // No listed offer the page would show → no misleading heading to warn on.
+        assert!(fit_booking_warnings(&state("booked", 0, 0, false)).is_empty());
+    }
+
+    #[test]
+    fn marker_without_booked_p4_warns() {
+        let w = fit_booking_warnings(&state("selecting", 1, 1, false));
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("marked booked but P4"), "{w:?}");
+        assert!(w[0].contains("is selecting"), "{w:?}");
+        let w = fit_booking_warnings(&state("", 1, 1, false));
+        assert!(w[0].contains("is unset"), "{w:?}");
     }
 }

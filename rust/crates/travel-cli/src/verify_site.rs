@@ -1,6 +1,6 @@
-//! `travel verify-site [--plan-id <id>] [--contact-sheet <dir>]` — read-only
-//! check of what the LIVE dashboard actually serves for each plan
-//! (docs/plans/2026-10-30-verify-site.md, phases 1-3: layers 1-4).
+//! `travel verify-site [--plan-id <id>] [--contact-sheet <dir>] [--render <dir>]`
+//! — read-only check of what the LIVE dashboard actually serves for each plan
+//! (docs/plans/2026-10-30-verify-site.md, phases 1-3: layers 1-4; layer 5).
 //!
 //! Layer 2 (asset / fresh): every expected map key (check-maps-fresh's own key
 //! list) and every other `map_artifacts` key is fetched from
@@ -31,11 +31,35 @@
 //! token-bearing URL reaches curl through `-K -` (stdin), never argv; only
 //! token fingerprints are ever printed.
 //!
+//! Two more default-run checks: GET `/sw.js` once per run (M3 — 200
+//! javascript, `Cache-Control: no-cache`, the offlineMiss text filled for both
+//! languages, no template placeholder left), and the `record` layer
+//! (`verify_site_record`, audit H1) per plan: the trip-record rows read once
+//! from Turso, then the viewer page fetched again pinned AFTER the trip
+//! (records render on past sessions only), each row checked against what the
+//! live page shows.
+//!
 //! Layer 4 (`--contact-sheet <dir>`): one thumbnail-grid PNG per plan
 //! (`verify_site_sheet`); advisory, never a verdict.
 //!
-//! Read-only apart from the run's own verify token rows: no other Turso writes, no
-//! Nominatim/OSRM/Overpass calls, no cookies. Plain-text verdict lines; exits
+//! Layer 5 (`--render <dir>`, opt-in; `verify_site_render`): the same token
+//! viewer page, opened in a real CDP Chrome (gwebcdb's `bridge-core`, attach-only,
+//! endpoint from `GWEBCDB_CDP_PORT`) in zh/en × 390px/1280px, inside the verify
+//! token's lifetime. FAILs: sideways overflow, broken images, doc links / day
+//! variants / map images present but not shown (or a variant closed), text that
+//! starts left of its card's title text (inset), and text cut at a day card's right
+//! edge (clipped); WARN on unloaded fonts. No CDP Chrome = one FAIL per plan, never
+//! a silent skip. Each summary box and day card is also saved as
+//! `<dir>/<plan>/<lang>-<viewport>-NN.png` (advisory, never a verdict).
+//! Every render page uses a disposable browser context. The offline pass saves
+//! a fresh copy, disconnects, checks local PDFs and maps, tests a partial SAVE,
+//! multiple tokens and languages, revocation, a late 403, and a stale-day clock
+//! transition. Its extra verify tokens are deleted before this plan's original
+//! token is deleted.
+//!
+//! Apart from its own temporary plan token and note fixtures: no other Turso writes, no
+//! Nominatim/OSRM/Overpass calls. The note owner checks use an explicitly
+//! supplied session cookie. Plain-text verdict lines; exits
 //! non-zero iff any FAIL.
 
 use std::{
@@ -52,23 +76,50 @@ use url::Url;
 
 use crate::snapshot_maps as maps;
 use crate::verify_site_page::{self as page, Lang, LegendRow, SlotFacts};
+use crate::verify_site_render as render;
+use crate::verify_site_offline as offline;
 use crate::verify_site_sheet::{self as sheet, SheetCell};
 
-pub const USAGE: &str = "travel verify-site [--plan-id <id>] [--contact-sheet <dir>]\n  \
-Read-only check of the LIVE dashboard: each map key's live bytes vs map_artifacts \
+pub const USAGE: &str = "travel verify-site [--plan-id <id>] [--contact-sheet <dir>] [--render <dir>] [--at YYYY-MM-DDTHH:MM]\n  \
+--at pins the dashboard clock (destination local time) instead of the day before the trip, so the during-trip page \
+(現在・接下來 card, today-only open day cards) is the one checked and rendered.\n  \
+Check the LIVE dashboard: each map key's live bytes vs map_artifacts \
 (sha256 + size; skipped keys must serve the worker placeholder), input-hash freshness \
 (recomputed from cached geocodes/road legs only), image content (size, geographic \
-background, title + credit), and the viewer page in zh \
+background, title + credit), the viewer page in zh \
 and en (page, language, no owner chrome, data-plan-id/data-view, map slots vs \
 map_artifacts via data-map-key, the ?v= map URL bytes, legends vs map_legend_stops, \
-companion/stay images, voucher PDF). All live plans by default. One verdict line per \
+companion/stay images, voucher PDFs, and plan-document PDFs (day/summary placement + sha256; \
+every local voucher link's ?v= must equal the first 12 chars of its plan_documents.sha256)), \
+GET /sw.js (200 javascript, Cache-Control no-cache, the offlineMiss text filled for zh+en, \
+no template placeholder left), and — per plan — the record layer: the trip-record rows \
+(record_status/record_note on activities, session_meals, day_route_segments; \
+record_summary_zh on sessions) read once from Turso, then the viewer page fetched again \
+in zh and en with ?at= pinned to noon the day AFTER the last dated main day (every \
+session past), where each done row must show its 實際 badge, each skipped row its \
+未前往 line (or, for legs, no line at all), each record_note its text and each \
+record_summary_zh the session focus; no record rows → one PASS. Rows are matched by the \
+worker's stable identifiers (data-activity-id, data-meal-order, data-seg-order, the \
+session anchor). All live plans by default. One verdict line per \
 check, then a summary; exits 1 on any FAIL. --contact-sheet <dir> also writes \
-<dir>/<plan>.png, a labelled thumbnail grid of the plan's live maps (advisory). The \
+<dir>/<plan>.png, a labelled thumbnail grid of the plan's live maps (advisory). \
+--render <dir> also opens the viewer page in a CDP Chrome (gwebcdb; GWEBCDB_CDP_PORT, \
+default 9222) in zh/en at 390px and 1280px and FAILs on sideways overflow, broken \
+images, hidden doc links/variants/map images, text left of its card's title (inset) \
+or cut at a day card's edge (clipped); no Chrome is a FAIL. It saves each summary box \
+and day card as <dir>/<plan>/<lang>-<viewport>-NN.png (advisory). It also runs \
+disposable-context offline checks: first save/reopen, partial-save retention, \
+ZH/EN with two tokens, revocation, delayed 403 cleanup, and yesterday-to-today \
+reopening. A context cleanup failure is a FAIL. The \
 viewer page is opened with a verify token minted for this run and deleted right after \
-(fingerprints only). Host: TRAVEL_DASHBOARD_HOST (as share-token).";
+(fingerprints only). The notes:* layer checks the plan notes (viewer and owner pages); \
+its owner checks need TRAVEL_VERIFY_SITE_OWNER_COOKIE (one-time cookie value from a \
+signed-in browser; never store it) — when unset, one WARN is printed and the owner \
+checks are skipped. \
+Host: TRAVEL_DASHBOARD_HOST (as share-token).";
 
 /// `plan_share_tokens.created_by` of the verify token.
-const VERIFY_CREATED_BY: &str = "verify-site";
+pub(crate) const VERIFY_CREATED_BY: &str = "verify-site";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Level {
@@ -86,6 +137,8 @@ pub(crate) enum Next {
     DeleteStale,
     /// Deploy the dashboard worker (the live page predates a markup change).
     Deploy,
+    /// Make a CDP Chrome reachable for the render layer.
+    Chrome,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +197,7 @@ pub(crate) struct PlannedKey {
 
 pub async fn run(args: &[String]) -> Result<(), String> {
     let args = parse_args(args)?;
+    let _ = AT_OVERRIDE.set(args.at.clone());
     let plan_arg = args.plan;
     // Write tier: the run mints (and deletes) its own verify token per plan.
     let conn = crate::db::connect_write()
@@ -159,23 +213,34 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         }
         None => live_plans,
     };
+    // A run killed between mint and delete leaves its verify token behind:
+    // nothing may stay shared, so the next run removes every such row first.
+    let leftover = remove_verify_tokens(&conn, None).await?;
+    crate::verify_site_notes::sweep(&conn).await?;
+    if leftover > 0 {
+        println!("note: removed {leftover} leftover verify token(s) of an interrupted run");
+    }
+
     let Some(first_plan) = plan_ids.first().cloned() else {
         println!("No plans to check.");
         println!("summary: 0 plan(s) · 0 PASS · 0 WARN · 0 FAIL");
         return Ok(());
     };
 
-    // A run killed between mint and delete leaves its verify token behind:
-    // nothing may stay shared, so the next run removes every such row first.
-    let leftover = remove_verify_tokens(&conn, None).await?;
-    if leftover > 0 {
-        println!("note: removed {leftover} leftover verify token(s) of an interrupted run");
-    }
-
     let host = crate::share_token::dashboard_host();
     let nonce = nonce()?;
     let tmp = std::env::temp_dir().join(format!("travel-verify-site-{nonce}.body"));
-    let result = verify_plans(&conn, &plan_ids, &first_plan, &host, &nonce, &tmp, args.contact_sheet.as_deref()).await;
+    let result = verify_plans(
+        &conn,
+        &plan_ids,
+        &first_plan,
+        &host,
+        &nonce,
+        &tmp,
+        args.contact_sheet.as_deref(),
+        args.render.as_deref(),
+    )
+    .await;
     let _ = fs::remove_file(&tmp);
     let tally = result?;
 
@@ -193,14 +258,14 @@ pub async fn run(args: &[String]) -> Result<(), String> {
 }
 
 #[derive(Default)]
-struct Tally {
+pub(crate) struct Tally {
     pass: usize,
     warn: usize,
     fail: usize,
 }
 
 impl Tally {
-    fn emit(&mut self, plan: &str, layer: &str, key: &str, check: &Check) {
+    pub(crate) fn emit(&mut self, plan: &str, layer: &str, key: &str, check: &Check) {
         match check.level {
             Level::Pass => self.pass += 1,
             Level::Warn => self.warn += 1,
@@ -228,11 +293,16 @@ fn format_line(plan: &str, layer: &str, key: &str, check: &Check) -> String {
         Some(Next::Deploy) => line.push_str(
             " → cd workers/trip-dashboard-rs && unset CLOUDFLARE_API_TOKEN && npx wrangler deploy",
         ),
+        Some(Next::Chrome) => line.push_str(
+            " → eval \"$(gwebcdb-session acquire | grep '^export GWEBCDB_CDP_PORT=')\" \
+             (or export GWEBCDB_CDP_PORT=<port> of a running CDP Chrome), then re-run",
+        ),
         None => {}
     }
     line
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_plans(
     conn: &Connection,
     plan_ids: &[String],
@@ -241,6 +311,7 @@ async fn verify_plans(
     nonce: &str,
     tmp: &Path,
     sheet_dir: Option<&Path>,
+    render_dir: Option<&Path>,
 ) -> Result<Tally, String> {
     // The worker answers every unusable /map/* request with one placeholder PNG
     // (HTTP 200). Learn its bytes from a key that cannot exist.
@@ -253,6 +324,15 @@ async fn verify_plans(
     if let Some(defect) = placeholder_defect {
         tally.emit("*", "asset", "placeholder", &defect);
     }
+    // M3: /sw.js once per run (plan-independent, no token) — the offline
+    // service worker every plan page registers must be served fresh and filled.
+    let hdr = tmp.with_extension("hdr");
+    let sw = match http_fetch(&format!("https://{host}/sw.js"), tmp, false, Some(&hdr)) {
+        Ok((live, headers)) => sw_verdict(&live, &cache_control_value(&headers)),
+        Err(e) => Check::fail(format!("fetch failed: {e}"), None),
+    };
+    let _ = fs::remove_file(&hdr);
+    tally.emit("*", "sw", "sw.js", &sw);
     for plan in plan_ids {
         let expected = crate::check_maps_fresh::expected_keys_for_plan(conn, plan).await?;
         let variants = travel_db::repo::days::variant_map(conn, plan, None).await?;
@@ -308,7 +388,10 @@ async fn verify_plans(
             }
         }
 
-        verify_viewer_page(conn, plan, host, tmp, &manifest, &placeholder, &mut tally).await?;
+        verify_viewer_page(conn, plan, host, tmp, &manifest, &placeholder, render_dir, &mut tally).await?;
+        for (key, check) in crate::verify_site_notes::check(conn, plan, host).await? {
+            tally.emit(plan, "notes:", &key, &check);
+        }
 
         if let Some(dir) = sheet_dir {
             let path = write_contact_sheet(dir, plan, &cells)?;
@@ -345,7 +428,7 @@ fn write_contact_sheet(dir: &Path, plan: &str, cells: &[SheetCell]) -> Result<Pa
 
 /// DELETE verify-site token rows: one token (`token`), or every leftover one
 /// (`None`). Returns rows removed. Share-token ('cli') rows are never touched.
-async fn remove_verify_tokens(conn: &Connection, token: Option<&str>) -> Result<u64, String> {
+pub(crate) async fn remove_verify_tokens(conn: &Connection, token: Option<&str>) -> Result<u64, String> {
     conn.execute(
         "DELETE FROM plan_share_tokens WHERE created_by = ?1 AND (?2 IS NULL OR token = ?2)",
         libsql::params![VERIFY_CREATED_BY, token.map(str::to_string)],
@@ -355,7 +438,7 @@ async fn remove_verify_tokens(conn: &Connection, token: Option<&str>) -> Result<
 }
 
 /// Replace every occurrence of the secret with its fingerprint.
-fn redact(text: &str, secret: &str) -> String {
+pub(crate) fn redact(text: &str, secret: &str) -> String {
     if secret.is_empty() {
         return text.to_string();
     }
@@ -426,8 +509,10 @@ async fn has_flights(conn: &Connection, plan_id: &str) -> Result<bool, String> {
         .is_some())
 }
 
-/// Layer 1 for one plan: mint this run's verify token, check the viewer page
-/// through it, and delete it again — whether the checks succeeded or not.
+/// Layer 1 (and layer 5 when `render_dir` is set) for one plan: mint this
+/// run's verify token, check the viewer page through it, and delete it again —
+/// whether the checks succeeded or not.
+#[allow(clippy::too_many_arguments)]
 async fn verify_viewer_page(
     conn: &Connection,
     plan: &str,
@@ -435,12 +520,13 @@ async fn verify_viewer_page(
     tmp: &Path,
     manifest: &HashMap<String, ArtifactRow>,
     placeholder: &[u8],
+    render_dir: Option<&Path>,
     tally: &mut Tally,
 ) -> Result<(), String> {
     let token = crate::share_token::mint_for_plan(conn, plan, VERIFY_CREATED_BY)
         .await
         .map_err(|e| format!("cannot mint this run's verify token for {plan}: {e}"))?;
-    let checked = viewer_page_checks(conn, plan, &token, host, tmp, manifest, placeholder, tally).await;
+    let checked = viewer_page_checks(conn, plan, &token, host, tmp, manifest, placeholder, render_dir, tally).await;
     let fp = crate::share_token::token_fingerprint(&token);
     // The delete outcome is reported even when the checks failed too: a token
     // that survived is the security-relevant half.
@@ -461,7 +547,8 @@ async fn verify_viewer_page(
     }
 }
 
-/// The viewer page (zh + en) through `token`.
+/// The viewer page (zh + en) through `token`; with `render_dir`, also the
+/// rendered page (layer 5) while the token is still alive.
 #[allow(clippy::too_many_arguments)]
 async fn viewer_page_checks(
     conn: &Connection,
@@ -471,6 +558,7 @@ async fn viewer_page_checks(
     tmp: &Path,
     manifest: &HashMap<String, ArtifactRow>,
     placeholder: &[u8],
+    render_dir: Option<&Path>,
     tally: &mut Tally,
 ) -> Result<(), String> {
     let day_numbers = crate::check_maps_fresh::read_day_numbers(conn, plan).await?;
@@ -491,11 +579,36 @@ async fn viewer_page_checks(
     };
     let legends = read_legend_rows(conn, plan).await?;
     let base = Url::parse(&format!("https://{host}/")).map_err(|e| format!("dashboard host {host:?}: {e}"))?;
-    let plan_url = crate::share_token::share_url(plan, token);
+    // Pin the dashboard clock outside the trip window (the day before the first
+    // main day): during a trip the worker serves a 現在・接下來 card and collapses
+    // every day card but today's — the page checks below want the deterministic,
+    // all-open page. The render layer (layer 5) loads the same pinned URL.
+    // `--at` replaces the pin (and the page is then the during-trip one when
+    // it falls on a trip day — the toc layer allows its collapsed day cards).
+    let at_override = AT_OVERRIDE.get().cloned().flatten();
+    let pin = match &at_override {
+        Some(at) => Some(at.clone()),
+        None => travel_db::repo::days::first_main_day_date(conn, plan)
+            .await?
+            .and_then(|d| page::outside_trip_pin(&d)),
+    };
+    let quick_pin = match &at_override {
+        Some(_) => quick_pin_for(
+            pin.is_some(),
+            at_override.as_deref(),
+            &travel_db::repo::days::main_day_dates(conn, plan).await?,
+        ),
+        None => quick_pin_for(pin.is_some(), None, &[]),
+    };
+    let plan_url = match &pin {
+        Some(at) => format!("{}&at={at}", crate::share_token::share_url(plan, token)),
+        None => crate::share_token::share_url(plan, token),
+    };
 
     let mut versioned: Vec<(String, Url)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut zh_doc = None;
+    let mut en_doc = None;
     for lang in [Lang::Zh, Lang::En] {
         let code = lang.code();
         let url = match lang {
@@ -517,6 +630,12 @@ async fn viewer_page_checks(
             continue;
         }
         for (layer, check) in page::variant_checks(&doc, &variants, &labels_for(lang), trip_days) {
+            tally.emit(plan, layer, code, &check);
+        }
+        for (layer, check) in page::toc_checks(&doc) {
+            tally.emit(plan, layer, code, &check);
+        }
+        for (layer, check) in page::quick_checks(&doc, &quick_pin, facts.has_flights) {
             tally.emit(plan, layer, code, &check);
         }
         for (key, check) in page::slot_checks(&doc.figures, &facts) {
@@ -542,8 +661,9 @@ async fn viewer_page_checks(
                 Err(c) => tally.emit(plan, "slot", &format!("{code}:{key}"), &c),
             }
         }
-        if lang == Lang::Zh {
-            zh_doc = Some(doc);
+        match lang {
+            Lang::Zh => zh_doc = Some(doc),
+            Lang::En => en_doc = Some(doc),
         }
     }
 
@@ -561,20 +681,54 @@ async fn viewer_page_checks(
         tally.emit(plan, "cached", &key, &check);
     }
 
-    // Extended checks: the language does not change these, so the zh page only.
+    let documents = travel_db::repo::plan_documents::list(conn, plan).await?;
+    for (code, doc) in [("zh", zh_doc.as_ref()), ("en", en_doc.as_ref())] {
+        if let Some(doc) = doc {
+            for (key, check) in page::document_placement_checks(doc, &documents) {
+                tally.emit(plan, "document", &format!("{code}:{key}"), &check);
+            }
+        }
+    }
     if let Some(doc) = zh_doc {
-        extended_checks(&doc, plan, &base, token, tmp, tally);
+        extended_checks(&doc, plan, &base, token, tmp, tally, &documents);
+    }
+
+    // The record layer (audit H1): fetches its own after-trip-pinned pages
+    // through the same token (no records → one PASS, no fetch).
+    crate::verify_site_record::run(conn, plan, token, tmp, tally).await;
+
+    if let Some(dir) = render_dir {
+        let targets = [("zh", plan_url.clone()), ("en", format!("{plan_url}&lang=en"))];
+        let report = render::render_plan(plan, &targets, token, dir).await;
+        for (key, check) in &report.checks {
+            tally.emit(plan, render::LAYER, key, check);
+        }
+        if let Some(n) = report.shots {
+            println!(
+                "render-shots {plan} {} ({n} image(s); advisory, not a verdict)",
+                report.shot_dir.display()
+            );
+        }
+        offline::run(conn, plan, host, token, &documents, tally).await;
     }
     Ok(())
 }
 
-/// Companion option maps, booked-stay photos and location minimaps, voucher PDFs.
-fn extended_checks(doc: &page::PageDoc, plan: &str, base: &Url, token: &str, tmp: &Path, tally: &mut Tally) {
+/// Companion option maps, booked-stay photos and location minimaps, voucher PDFs and plan documents.
+fn extended_checks(
+    doc: &page::PageDoc,
+    plan: &str,
+    base: &Url,
+    token: &str,
+    tmp: &Path,
+    tally: &mut Tally,
+    documents: &[travel_db::repo::plan_documents::PlanDocument],
+) {
     let external = |key: String, src: &str, tally: &mut Tally| {
         let check = match base.join(src) {
             Err(e) => Check::fail(format!("image src does not parse as a URL ({e})"), None),
-            Ok(url) => match http_fetch(url.as_str(), tmp, true) {
-                Ok(live) => {
+            Ok(url) => match http_fetch(url.as_str(), tmp, true, None) {
+                Ok((live, _)) => {
                     let c = page::external_image_verdict(live.http, &live.content_type, live.body.len());
                     Check { detail: format!("{}: {}", url.host_str().unwrap_or("?"), c.detail), ..c }
                 }
@@ -618,6 +772,26 @@ fn extended_checks(doc: &page::PageDoc, plan: &str, base: &Url, token: &str, tmp
         };
         tally.emit(plan, "extra", &format!("voucher-{}", i + 1), &check);
     }
+    let valid_hrefs = page::valid_document_hrefs(doc, documents);
+    for document in documents {
+        let Some(href) = valid_hrefs.get(&document.doc_key) else {
+            tally.emit(
+                plan,
+                "document",
+                &format!("pdf:{}", document.doc_key),
+                &Check::fail(format!("{} has no identity-valid link on the zh page", document.doc_key), None),
+            );
+            continue;
+        };
+        let check = match page::voucher_target(base, href, token) {
+            Err(c) => Check::fail(c.detail, c.next),
+            Ok(url) => match http_get(url.as_str(), tmp) {
+                Ok(live) => page::document_verdict(live.http, &live.body, &document.sha256),
+                Err(e) => Check::fail(format!("document fetch failed: {}", redact(&e, token)), None),
+            },
+        };
+        tally.emit(plan, "document", &format!("pdf:{}", document.doc_key), &check);
+    }
 }
 
 fn dedup(items: &[String]) -> Vec<&str> {
@@ -629,6 +803,36 @@ fn dedup(items: &[String]) -> Vec<&str> {
 pub(crate) struct Args {
     pub(crate) plan: Option<String>,
     pub(crate) contact_sheet: Option<PathBuf>,
+    pub(crate) render: Option<PathBuf>,
+    /// `--at YYYY-MM-DDTHH:MM`: the destination-local clock the dashboard is pinned to
+    /// (default: noon the day before the first main day — outside the trip).
+    pub(crate) at: Option<String>,
+}
+
+/// The `--at` override for this run (set once in [`run`]).
+/// Which quick-layer rule applies. No `--at`: the day-before pin (`Outside`) when the plan has
+/// dated main days, else `None`. With `--at`: `Inside` when its date is one of the main-day
+/// dates (set membership, not min/max — a gap day is outside), else `Outside`.
+fn quick_pin_for(has_pin: bool, at: Option<&str>, main_dates: &[String]) -> page::QuickPin {
+    match at {
+        None if has_pin => page::QuickPin::Outside,
+        None => page::QuickPin::None,
+        Some(at) => {
+            let date = at.split('T').next().unwrap_or(at);
+            if main_dates.iter().any(|d| d == date) {
+                page::QuickPin::Inside(date.to_string())
+            } else {
+                page::QuickPin::Outside
+            }
+        }
+    }
+}
+
+static AT_OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Strict `YYYY-MM-DDTHH:MM` with a real date and time (what the worker accepts).
+fn valid_at(s: &str) -> bool {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").is_ok() && s.len() == 16
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -650,6 +854,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 out.contact_sheet = Some(PathBuf::from(value(i, "--contact-sheet")?));
                 i += 2;
             }
+            "--render" => {
+                out.render = Some(PathBuf::from(value(i, "--render")?));
+                i += 2;
+            }
+            "--at" => {
+                let v = value(i, "--at")?;
+                if !valid_at(&v) {
+                    return Err(format!("--at must be YYYY-MM-DDTHH:MM (destination local time), got {v:?}"));
+                }
+                out.at = Some(v);
+                i += 2;
+            }
             other => return Err(format!("unexpected argument: {other}\nUsage:\n  {USAGE}")),
         }
     }
@@ -665,8 +881,8 @@ fn nonce() -> Result<String, String> {
 }
 
 /// GET one URL with curl, no redirects (the dashboard worker answers directly).
-fn http_get(url: &str, body_path: &Path) -> Result<Live, String> {
-    http_fetch(url, body_path, false)
+pub(crate) fn http_get(url: &str, body_path: &Path) -> Result<Live, String> {
+    http_fetch(url, body_path, false, None).map(|(live, _)| live)
 }
 
 /// The curl config line that hands `url` to curl on stdin (`-K -`), so a
@@ -682,14 +898,20 @@ pub(crate) fn curl_config_url(url: &str) -> Result<String, String> {
 /// GET one URL with curl. `-q` (first) ignores ~/.curlrc and no cookie options
 /// are passed, so no session cookie can ever turn this into an owner request.
 /// The URL travels on stdin (`-K -`). `follow` allows https-only redirects
-/// (external images, as a browser would follow them).
-fn http_fetch(url: &str, body_path: &Path, follow: bool) -> Result<Live, String> {
+/// (external images, as a browser would follow them). `headers_out`, when
+/// given, receives the response headers (lowercased) for the checks that need
+/// them (/sw.js's Cache-Control).
+fn http_fetch(url: &str, body_path: &Path, follow: bool, headers_out: Option<&Path>) -> Result<(Live, String), String> {
     // A response with no body leaves no file: never read a previous fetch's bytes.
     let _ = fs::remove_file(body_path);
     let mut cmd = Command::new("curl");
     cmd.args(["-q", "-sS", "--max-time", "30", "--proto", "=https", "-K", "-", "-o"])
         .arg(body_path)
         .args(["-w", "%{http_code}\t%{content_type}"]);
+    if let Some(hdr) = headers_out {
+        let _ = fs::remove_file(hdr);
+        cmd.arg("-D").arg(hdr);
+    }
     if follow {
         cmd.args(["-L", "--max-redirs", "5", "--proto-redir", "=https"]);
     }
@@ -722,12 +944,16 @@ fn http_fetch(url: &str, body_path: &Path, follow: bool) -> Result<Live, String>
         .trim()
         .parse::<u16>()
         .map_err(|_| format!("curl reported no HTTP status ({meta:?})"))?;
+    let headers = match headers_out {
+        Some(hdr) => fs::read_to_string(hdr).map_err(|e| format!("cannot read {}: {e}", hdr.display()))?.to_lowercase(),
+        None => String::new(),
+    };
     let body = match fs::read(body_path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("cannot read {}: {e}", body_path.display())),
     };
-    Ok(Live { http, content_type: content_type.trim().to_string(), body })
+    Ok((Live { http, content_type: content_type.trim().to_string(), body }, headers))
 }
 
 /// The placeholder probe must be identifiable as the worker's 1×1 PNG
@@ -798,6 +1024,96 @@ fn png_dims(bytes: &[u8]) -> Option<(u32, u32)> {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+// ---------------------------------------------------------------------------
+// The /sw.js layer (M3): the offline service worker the plan page registers
+// ---------------------------------------------------------------------------
+
+/// The offlineMiss copy the worker fills into /sw.js at serve time — this pair
+/// must equal `offlineMiss` in workers/trip-dashboard-rs/src/i18n.rs (the slot
+/// rules below are locked to the worker the same way). A copy change on the
+/// worker side turns this layer red until the pair here is updated with it.
+const SW_MISS_ZH: &str = "這一頁還沒存到這支手機。連上網路後打開，看到『已存好』之後就能離線看。";
+const SW_MISS_EN: &str = "This page has not been saved on this phone yet. Open it while online; once you see the Saved notice, you can read it offline.";
+
+/// sw.rs `js_str_escape` — the exact form the texts take inside the served
+/// script (backslash, quote, `<`, newline, CR), so the containment check below
+/// tests what the worker actually serves, not the raw i18n string.
+fn sw_js_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '<' => out.push_str("\\u003c"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The `Cache-Control` value of a curl `-D` header block (status line +
+/// response headers): every occurrence of the header joined with ", " the way
+/// HTTP combines repeated ones, "" when the block has none. The header NAME
+/// matches case-insensitively ([`http_fetch`] lowercases the block; the parser
+/// stays case-insensitive either way). The judge must never be fed the whole
+/// block — no comma-separated piece of a full header block equals a directive,
+/// so a healthy `/sw.js` would always FAIL. Pure.
+pub(crate) fn cache_control_value(header_block: &str) -> String {
+    header_block
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("cache-control"))
+        .map(|(_, value)| value.trim().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// M3 judge for one GET /sw.js: HTTP 200, a javascript content type,
+/// `Cache-Control: no-cache` (a cacheable SW freezes offline fixes), and the
+/// offlineMiss text FILLED for both languages — no `{tdMiss*}` placeholder
+/// left (an unfilled SW would show raw template text as the offline page).
+/// `cache_control` is the header VALUE (comma-separated directives, ""
+/// when absent — [`cache_control_value`] extracts it). Pure.
+pub(crate) fn sw_verdict(live: &Live, cache_control: &str) -> Check {
+    if live.http != 200 {
+        return Check::fail(format!("HTTP {} (expected 200)", live.http), None);
+    }
+    let mime = live.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if !mime.contains("javascript") {
+        return Check::fail(
+            format!("content-type {:?} (expected application/javascript)", live.content_type),
+            Some(Next::Deploy),
+        );
+    }
+    if !cache_control.split(',').any(|d| d.trim().eq_ignore_ascii_case("no-cache")) {
+        return Check::fail(
+            format!(
+                "Cache-Control {} (expected no-cache — browsers would hold a stale service worker)",
+                if cache_control.is_empty() { "absent".to_string() } else { format!("{cache_control:?}") }
+            ),
+            Some(Next::Deploy),
+        );
+    }
+    let body = String::from_utf8_lossy(&live.body);
+    let unfilled: Vec<&str> = [("zh", SW_MISS_ZH), ("en", SW_MISS_EN)]
+        .into_iter()
+        .filter(|(_, text)| !body.contains(&sw_js_escape(text)))
+        .map(|(lang, _)| lang)
+        .collect();
+    if !unfilled.is_empty() {
+        return Check::fail(
+            format!("offlineMiss text not filled for {} — the SW would show something else offline", unfilled.join("+")),
+            Some(Next::Deploy),
+        );
+    }
+    if body.contains("{tdMiss") {
+        return Check::fail("unfilled {tdMiss*} placeholder left in the served script", Some(Next::Deploy));
+    }
+    Check::pass(format!("{} bytes, javascript, no-cache, offlineMiss filled (zh+en)", live.body.len()))
 }
 
 fn short(sha: &str) -> &str {
@@ -1274,6 +1590,20 @@ fn strip_text_missing(img: &Img, rect: Rect, need: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quick_pin_for_matches_the_at_date_against_main_days() {
+        use crate::verify_site_page::QuickPin;
+        let days: Vec<String> = ["2026-11-14", "2026-11-16"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(quick_pin_for(true, Some("2026-11-14T10:30"), &days), QuickPin::Inside("2026-11-14".into()));
+        assert_eq!(quick_pin_for(true, Some("2026-11-16T00:00"), &days), QuickPin::Inside("2026-11-16".into()));
+        assert_eq!(quick_pin_for(true, Some("2026-11-13T12:00"), &days), QuickPin::Outside);
+        assert_eq!(quick_pin_for(true, Some("2026-11-17T12:00"), &days), QuickPin::Outside);
+        // A gap between main days (e.g. only a variant has that date) is outside.
+        assert_eq!(quick_pin_for(true, Some("2026-11-15T12:00"), &days), QuickPin::Outside);
+        assert_eq!(quick_pin_for(true, None, &days), QuickPin::Outside);
+        assert_eq!(quick_pin_for(false, None, &[]), QuickPin::None);
+    }
+
     use super::*;
     use crate::snapshot_maps::test_render::{self, Bg};
 
@@ -1554,6 +1884,19 @@ mod tests {
         let a = parse_args(&s(&["--contact-sheet", "/tmp/cs", "--plan-id", "p"])).unwrap();
         assert_eq!(a.contact_sheet.as_deref(), Some(Path::new("/tmp/cs")));
         assert!(parse_args(&s(&["--contact-sheet"])).is_err());
+        let a = parse_args(&s(&["--render", "/tmp/rs", "--contact-sheet", "/tmp/cs"])).unwrap();
+        assert_eq!(a.render.as_deref(), Some(Path::new("/tmp/rs")));
+        assert_eq!(a.contact_sheet.as_deref(), Some(Path::new("/tmp/cs")));
+        assert_eq!(parse_args(&s(&["--plan-id", "p"])).unwrap().render, None);
+        assert_eq!(
+            parse_args(&s(&["--at", "2026-11-15T10:30"])).unwrap().at.as_deref(),
+            Some("2026-11-15T10:30")
+        );
+        assert!(parse_args(&s(&["--at", "2026-11-31T10:30"])).is_err());
+        assert!(parse_args(&s(&["--at", "2026-11-15 10:30"])).is_err());
+        assert!(parse_args(&s(&["--at"])).is_err());
+        assert!(parse_args(&s(&["--render"])).is_err());
+        assert!(parse_args(&s(&["--render", "--plan-id", "p"])).is_err());
         // The token is per run now: the old provisioning flags are gone.
         assert!(parse_args(&s(&["--plan-id", "p", "--provision-token"])).is_err());
     }
@@ -1578,6 +1921,9 @@ mod tests {
         assert!(line.contains("r2 object delete trip-dashboard-maps/p-1/day-3.png --remote"), "{line}");
         let line = format_line("p-1", "ident", "zh", &Check::fail("x", Some(Next::Deploy)));
         assert!(line.contains("npx wrangler deploy"), "{line}");
+        let line = format_line("p-1", "render", "cdp", &Check::fail("no CDP Chrome", Some(Next::Chrome)));
+        assert!(line.starts_with("FAIL p-1 render  cdp  no CDP Chrome → "), "{line}");
+        assert!(line.contains("gwebcdb-session acquire") && line.contains("GWEBCDB_CDP_PORT"), "{line}");
     }
 
     #[test]
@@ -1589,6 +1935,99 @@ mod tests {
         assert_eq!(sheet_note(&row("skipped", b""), &live(200, &ph), &ph), ("skipped".into(), false));
         assert_eq!(sheet_note(&row("skipped", b""), &live(200, &map), &ph), ("skipped but served".into(), true));
         assert_eq!(sheet_note(&row("failed", b""), &live(200, &ph), &ph), ("failed".into(), false));
+    }
+
+    // ---- the /sw.js layer (M3) ----
+
+    fn sw_live(content_type: &str, body: &str) -> Live {
+        Live { http: 200, content_type: content_type.into(), body: body.as_bytes().to_vec() }
+    }
+
+    /// A served-and-filled /sw.js as the worker writes it (sw.rs `script()`).
+    fn sw_body() -> String {
+        format!(
+            "var KEY_PARAMS=['plan','lang','token'];var MISS_ZH='{}';var MISS_EN='{}';",
+            sw_js_escape(SW_MISS_ZH),
+            sw_js_escape(SW_MISS_EN)
+        )
+    }
+
+    #[test]
+    fn sw_verdict_passes_a_served_filled_script() {
+        let good = "no-cache";
+        assert_eq!(sw_verdict(&sw_live("application/javascript; charset=utf-8", &sw_body()), good).level, Level::Pass);
+        // The directive may sit among others and in any case.
+        assert_eq!(sw_verdict(&sw_live("application/javascript", &sw_body()), "public, NO-CACHE, max-age=0").level, Level::Pass);
+    }
+
+    #[test]
+    fn cache_control_value_extracts_the_header_from_a_full_header_block() {
+        // A real curl -D block: status line + several headers, CRLF line ends,
+        // mixed-case header names, a date whose value itself holds commas and
+        // a second colon.
+        let block = "HTTP/2 200\r\n\
+                     content-type: application/javascript; charset=utf-8\r\n\
+                     Cache-Control: no-cache\r\n\
+                     content-length: 1234\r\n\
+                     date: Wed, 18 Nov 2026 02:03:04 GMT\r\n\
+                     vary: accept-encoding\r\n";
+        assert_eq!(cache_control_value(block), "no-cache");
+        // Repeated headers combine; directives inside the value stay verbatim
+        // for sw_verdict's comma split.
+        let multi = "HTTP/2 200\r\ncache-control: public\r\ncache-control: max-age=0, no-cache\r\n";
+        assert_eq!(cache_control_value(multi), "public, max-age=0, no-cache");
+        // Absent → "" (the judge's "absent" branch).
+        assert_eq!(cache_control_value("HTTP/2 200\r\ncontent-type: text/html\r\n"), "");
+        assert_eq!(cache_control_value(""), "");
+    }
+
+    #[test]
+    fn sw_verdict_judges_the_parsed_value_not_the_whole_block() {
+        // Round-1 wiring handed sw_verdict the ENTIRE header block, so a
+        // healthy /sw.js (cache-control: no-cache) always FAILed: no comma
+        // piece of a whole header block equals a directive. The judge must
+        // receive cache_control_value's extraction…
+        let block = "HTTP/2 200\r\ncontent-type: application/javascript; charset=utf-8\r\n\
+                     cache-control: no-cache\r\ncontent-length: 1234\r\n";
+        assert_eq!(
+            sw_verdict(&sw_live("application/javascript", &sw_body()), &cache_control_value(block)).level,
+            Level::Pass
+        );
+        // …and the whole block (the old input) still cannot pass — the
+        // regression guard for exactly this wiring.
+        assert_eq!(sw_verdict(&sw_live("application/javascript", &sw_body()), block).level, Level::Fail);
+    }
+
+    #[test]
+    fn sw_verdict_fails_every_defect() {
+        let good = "no-cache";
+        let body = sw_body();
+        // Not JS.
+        let c = sw_verdict(&sw_live("text/html", &body), good);
+        assert!(c.level == Level::Fail && c.detail.contains("content-type"), "{c:?}");
+        // Not 200.
+        let mut gone = sw_live("application/javascript", &body);
+        gone.http = 404;
+        assert_eq!(sw_verdict(&gone, good).level, Level::Fail);
+        // Cacheable SW: browsers would hold a stale one.
+        let c = sw_verdict(&sw_live("application/javascript", &body), "max-age=86400");
+        assert!(c.level == Level::Fail && c.detail.contains("no-cache"), "{c:?}");
+        // Unfilled template placeholders.
+        let raw = "var MISS_ZH='{tdMissZh}';var MISS_EN='{tdMissEn}';";
+        let c = sw_verdict(&sw_live("application/javascript", raw), good);
+        assert!(c.level == Level::Fail && c.detail.contains("offlineMiss"), "{c:?}");
+        // One language filled with the wrong copy.
+        let half = format!("var MISS_ZH='{}';var MISS_EN='wrong copy';", sw_js_escape(SW_MISS_ZH));
+        assert_eq!(sw_verdict(&sw_live("application/javascript", &half), good).level, Level::Fail);
+    }
+
+    #[test]
+    fn sw_js_escape_matches_the_worker() {
+        // sw.rs `js_str_escape`: quote, backslash, `<` (as <), newline, CR.
+        assert_eq!(sw_js_escape("a'b\\c<d\ne\r'"), "a\\'b\\\\c\\u003cd\\ne\\r\\'");
+        // The live offlineMiss copy contains none of those, so escaped == raw.
+        assert_eq!(sw_js_escape(SW_MISS_ZH), SW_MISS_ZH);
+        assert_eq!(sw_js_escape(SW_MISS_EN), SW_MISS_EN);
     }
 
     /// Live smoke (TRAVEL_VERIFY_SITE_LIVE=1 only): the real worker's

@@ -1,4 +1,5 @@
 mod bookings;
+mod record;
 mod cascade;
 mod catalog_audit; // catalog_runs audit helper for global OTA-catalog mutations
 mod checks; // shared lint predicates (single source of truth) — see checks.rs
@@ -24,12 +25,15 @@ mod ota_status; // ota-status DB-native provider coverage view
 mod plan;
 mod promote_offers;
 mod plan_resolver;
+mod plan_documents;
+mod notes; // travel notes (independent of plans; audited by note_events only)
 mod plans;
 mod scrape_parser;
 mod set_ota_catalog; // set-ota-source/coverage/region/workflow/url-param catalog mutations
 mod set_poi_coords; // set-poi-coords — geocode a destination_pois row (slug-keyed, no audit triad)
 mod set_poi_title; // set-poi-title — rename a destination_pois title (+ --segments labels; slug-keyed, no audit triad)
 mod set_place_geocode; // set-place-geocode — manually pin a segment place label Nominatim can't resolve (cache row, no audit triad)
+mod weather_providers; // set-weather-provider / weather-providers — weather attribution reference data (global, no audit triad)
 mod set_clothing_tip; // set-clothing-tip — clothing_tips band for the dashboard weather line (global, no audit triad)
 mod add_transit; // add-transit — add a destination_transit station pair (slug-keyed, no audit; feeds derive-routes)
 mod add_omiyage; // add-omiyage — omiyage item + purchase location (slug-keyed, no audit triad)
@@ -38,6 +42,7 @@ mod query_accommodation; // query-accommodation — domestic stays (destination-
 mod omiyage_worklist; // omiyage-worklist — read-only research worklist of omiyage-tagged POIs (writes nothing)
 mod set_activity;
 mod set_activity_poi;
+mod set_activity_geocode; // set-activity-geocode — pin an activity on the day map
 mod confirm_recommendations;
 mod derive_routes;
 mod transit_key; // shared destination_transit pair-key math (derive-routes lookup + add-transit write)
@@ -108,10 +113,15 @@ mod db_cleanup_deleted; // db cleanup-deleted (batched hard-wipe of soft-deleted
 mod mark_maps_snapshotted; // mark-maps-snapshotted (stamp dashboard map snapshot time)
 mod check_maps_fresh;   // check-maps-fresh (map-snapshot staleness lint)
 mod snapshot_maps;      // snapshot-maps (Turso → Rust PNG renderer → R2)
-mod verify_site;        // verify-site (read-only check of the LIVE dashboard maps vs Turso)
+mod verify_site;        // verify-site live dashboard checks and temporary verification fixtures
+mod verify_site_offline; // verify-site disposable-context offline checks
+mod verify_site_notes;  // verify-site temporary note fixtures and live anti-goal checks
 mod verify_site_page;   // verify-site layer 1: viewer-page HTML judgements (pure)
+mod verify_site_record; // verify-site record layer: trip-record rows vs the live page
 mod verify_site_sheet;  // verify-site layer 4: --contact-sheet thumbnail grid
+mod verify_site_render; // verify-site layer 5: --render rendered-page checks (CDP Chrome)
 mod road_leg;           // road-leg list|refetch — OSRM road-geometry cache management
+mod update_route_segment; // update-route-segment / delete-route-segment
 mod set_accommodation;  // set-accommodation — domestic Taiwan accommodation booking (P4 booked)
 mod clear_accommodation; // clear-accommodation — cancel domestic accommodation (P4 -> selecting)
 mod list_accommodations; // list-accommodations — list domestic_accommodations (slug-keyed, no --plan-id)
@@ -274,6 +284,12 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [cmd, rest @ ..] if cmd == "add-transit" => {
             add_transit::run(rest).await
         }
+        [cmd, rest @ ..] if cmd == "set-weather-provider" => {
+            weather_providers::run_set(rest).await
+        }
+        [cmd, rest @ ..] if cmd == "weather-providers" => {
+            weather_providers::run_list(rest).await
+        }
         [cmd, rest @ ..] if cmd == "set-clothing-tip" => {
             set_clothing_tip::run(rest).await
         }
@@ -423,9 +439,39 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             set_day_theme::run(rest, plan_id).await?;
             Ok(())
         }
+        [cmd, rest @ ..] if cmd == "record-activity" => {
+            if wants_help(rest, record::ACTIVITY_USAGE) { return Ok(()); }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            record::run_activity(rest, plan_id).await?;
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "record-meal" => {
+            if wants_help(rest, record::MEAL_USAGE) { return Ok(()); }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            record::run_meal(rest, plan_id).await?;
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "record-leg" => {
+            if wants_help(rest, record::LEG_USAGE) { return Ok(()); }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            record::run_leg(rest, plan_id).await?;
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "record-session" => {
+            if wants_help(rest, record::SESSION_USAGE) { return Ok(()); }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            record::run_session(rest, plan_id).await?;
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "clear-record" => {
+            if wants_help(rest, record::CLEAR_USAGE) { return Ok(()); }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            record::run_clear(rest, plan_id).await?;
+            Ok(())
+        }
         [cmd, rest @ ..] if cmd == "set-hotel" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
-                println!("Usage:\n  travel set-hotel [--dest slug] [--name \"Hotel Name\"] [--check-in YYYY-MM-DD] [--access \"route1 | route2\"] [--note \"...\"] [--source <provenance>]");
+                println!("Usage:\n  travel set-hotel [--dest slug] [--name \"Hotel Name\"] [--check-in YYYY-MM-DD] [--access \"route1 | route2\"] [--note \"...\"] [--source <provenance>] [--address \"<text>\"] [--phone \"<text>\"]\n  --address / --phone: the booked hotel's address and phone, shown on the dashboard 常用資訊 card (arrival card / customs form; phone as a tel: link). Needs `travel db migrate` once (hotels.address / hotels.phone).");
                 return Ok(());
             }
             let plan_id = plan_resolver::resolve_plan_id(rest).await?;
@@ -468,7 +514,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [cmd, rest @ ..] if cmd == "set-fit-offer" => {
             if wants_help(
                 rest,
-                "travel set-fit-offer <offer-id> [--order N] [--dest <slug>]\n  travel set-fit-offer <offer-id> --remove [--dest <slug>]\n  travel set-fit-offer --list [--dest <slug>]\n  Curate which package offers the dashboard FIT comparison lists (plan_fit_offers). The offer must be a package offer for the destination.",
+                "travel set-fit-offer <offer-id> [--order N] [--dest <slug>]\n  travel set-fit-offer <offer-id> --remove [--dest <slug>]\n  travel set-fit-offer <offer-id> --booked | --not-booked [--dest <slug>]\n  travel set-fit-offer --list [--dest <slug>]\n  Curate which package offers the dashboard FIT comparison lists (plan_fit_offers). The offer must be a package offer for the destination.\n  --booked marks an already-listed offer as the FIT that was actually booked (for a plan booked via set-flight/set-hotel with no offer selection); it unmarks any other booked FIT for the destination and says which. --not-booked unmarks it. An offer not in the list fails.",
             ) {
                 return Ok(());
             }
@@ -577,6 +623,22 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             set_route_segment::run(rest, plan_id).await?;
             Ok(())
         }
+        [cmd, rest @ ..] if cmd == "update-route-segment" => {
+            if wants_help(rest, update_route_segment::UPDATE_USAGE) {
+                return Ok(());
+            }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            update_route_segment::run_update(rest, plan_id).await?;
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "delete-route-segment" => {
+            if wants_help(rest, update_route_segment::DELETE_USAGE) {
+                return Ok(());
+            }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            update_route_segment::run_delete(rest, plan_id).await?;
+            Ok(())
+        }
         [cmd, rest @ ..] if cmd == "set-route-segments-bulk" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
                 println!("Usage:\n  travel set-route-segments-bulk <day> --seg \"from|to|mode[|duration[|start_time[|notes]]]\" [--seg ...] [--recommended] [--dest <slug>]\n  (--recommended marks every segment AI-recommended/unconfirmed)");
@@ -622,6 +684,64 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             set_tod::run_meals(rest, plan_id).await?;
             Ok(())
         }
+        [cmd, rest @ ..] if cmd == "add-meal" => {
+            if wants_help(
+                rest,
+                "travel add-meal <day> <session> --meal \"<text>\" [--recommended] [--dest <slug>]\n  (append one meal; nothing is replaced — audited)",
+            ) {
+                return Ok(());
+            }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            set_tod::run_add_meal(rest, plan_id).await?;
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "set-meal" => {
+            if wants_help(
+                rest,
+                "travel set-meal <day> <session> <text-match> --meal \"<new text>\" [--dest <slug>]\n  (change ONE meal in place by unique text match; ambiguous fails — audited)",
+            ) {
+                return Ok(());
+            }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            set_tod::run_set_meal(rest, plan_id).await?;
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "set-activity-notes" => {
+            if wants_help(
+                rest,
+                "travel set-activity-notes <day> <session> <id|title> --notes \"<text>\" | --clear [--dest <slug>]\n  (change one activity's notes in place; id and poi_id preserved — audited)",
+            ) {
+                return Ok(());
+            }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            set_activity::run_set_notes(rest, plan_id).await?;
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "set-activity-geocode" => {
+            if wants_help(rest, set_activity_geocode::USAGE) {
+                return Ok(());
+            }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            set_activity_geocode::run(rest, plan_id).await?;
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "update-activity" => {
+            if wants_help(rest, set_activity::UPDATE_USAGE) {
+                return Ok(());
+            }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            set_activity::run_update(rest, plan_id).await?;
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "clear-meals" => {
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                println!("Usage:\n  travel clear-meals <day> <session> [--dest <slug>]\n  (delete every meal of one session; audited. No meals -> note only, no version bump)");
+                return Ok(());
+            }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            set_tod::run_clear_meals(rest, plan_id).await?;
+            Ok(())
+        }
         [cmd, rest @ ..] if cmd == "set-activity-time" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
                 println!("Usage:\n  travel set-activity-time <day> <session> <activity> [--start HH:MM] [--end HH:MM] [--fixed true|false] [--dest <slug>]");
@@ -659,7 +779,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         [cmd, rest @ ..] if cmd == "move-activity" => {
-            if wants_help(rest, "travel move-activity <day> <from-session> <to-session> <id|title> [--to-day N] [--dest slug]\n  (move an activity to another session/day, preserving its id + poi link; appended at the end of the target session)") { return Ok(()); }
+            if wants_help(rest, "travel move-activity <day> <from-session> <to-session> <id|title> [--to-day N] [--dest slug]\n  (move an activity to another session/day, preserving its id + poi link + pin + requested_by; appended at the END of the target session — to set a position use reorder-activities; a title matching several activities fails and lists them, pass the id)") { return Ok(()); }
             let plan_id = plan_resolver::resolve_plan_id(rest).await?;
             set_activity::run_move(rest, plan_id).await?;
             Ok(())
@@ -672,6 +792,39 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             let plan_id = plan_resolver::resolve_plan_id(rest).await?;
             set_activity::run_reorder(rest, plan_id).await?;
             Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "add-document" => {
+            if wants_help(rest, plan_documents::ADD_USAGE) { return Ok(()); }
+            plan_resolver::reject_unknown_flags(rest, &["--kind", "--label", "--label-zh", "--file", "--day", "--sort", "--dest", "--plan-id", "--plan-path", "--travel-date", "--travel-start", "--travel-end"], &[])?;
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            plan_documents::run_add(rest, plan_id).await
+        }
+        [cmd, rest @ ..] if cmd == "remove-document" => {
+            if wants_help(rest, plan_documents::REMOVE_USAGE) { return Ok(()); }
+            plan_resolver::reject_unknown_flags(rest, &["--plan-id", "--plan-path", "--travel-date", "--travel-start", "--travel-end"], &[])?;
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            plan_documents::run_remove(rest, plan_id).await
+        }
+        [cmd, rest @ ..] if cmd == "documents" => {
+            if wants_help(rest, plan_documents::LIST_USAGE) { return Ok(()); }
+            plan_resolver::reject_unknown_flags(rest, &["--plan-id", "--plan-path", "--travel-date", "--travel-start", "--travel-end"], &[])?;
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            plan_documents::run_list(rest, plan_id).await
+        }
+        [cmd, rest @ ..] if cmd == "notes" => {
+            if wants_help(rest, notes::USAGE_NOTES) { return Ok(()); }
+            notes::run_notes(rest).await
+        }
+        [cmd, rest @ ..] if cmd == "note" => {
+            if rest.is_empty() || rest.iter().any(|a| a == "--help" || a == "-h") {
+                println!("Usage:\n  {}", notes::USAGE_NOTE);
+                return Ok(());
+            }
+            notes::run_note(rest).await
+        }
+        [cmd, rest @ ..] if cmd == "note-share" => {
+            if wants_help(rest, notes::USAGE_SHARE) { return Ok(()); }
+            notes::run_share(rest).await
         }
         [cmd, rest @ ..] if cmd == "bookings" => view_bookings::run(rest).await,
         [cmd, rest @ ..] if cmd == "itinerary" => view_itinerary::run(rest).await,
@@ -784,7 +937,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             if wants_help(rest, verify_site::USAGE) {
                 return Ok(());
             }
-            plan_resolver::reject_unknown_flags(rest, &["--plan-id", "--contact-sheet"], &[])?;
+            plan_resolver::reject_unknown_flags(rest, &["--plan-id", "--contact-sheet", "--render", "--at"], &[])?;
             verify_site::run(rest).await
         }
         // OSRM road-geometry cache management (global, no --plan-id).
@@ -899,7 +1052,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         [cmd, rest @ ..] if cmd == "validate-itinerary" => {
-            if wants_help(rest, "travel validate-itinerary [--dest slug] [--severity error|warn|info]\n  (lint the daily itinerary: map links, open hours, reservations)") { return Ok(()); }
+            if wants_help(rest, "travel validate-itinerary [--dest slug] [--severity error|warn|info]\n  (lint the daily itinerary: map links, open hours)") { return Ok(()); }
             let plan_id = plan_resolver::resolve_plan_id(rest).await?;
             validate_itinerary::run(rest, plan_id).await?;
             Ok(())
@@ -1067,6 +1220,7 @@ VIEWS\n\
   itinerary [--dest slug]       daily plan\n\
   transport [--dest slug]       transport summary\n\
   bookings [--dest slug]        booking ledger\n\
+  documents [--plan-id P]       ticket / voucher PDF documents\n\
   query-bookings [--dest slug] [--category c] [--status s] [--max N]\n\
   query-offers [--source a,b] [--dest d] [--max-price N] [--start D] [--end D] [--limit N] [--capture-id|--job-id|--attempt-id]\n\
   query-recommendations [--day N] [--session s] [--kind activity|meal|route] [--dest slug]  List AI-recommended items awaiting confirmation\n\
@@ -1081,6 +1235,8 @@ VIEWS\n\
 ITINERARY EDITS (mutations — audited; most take [--dest slug])\n\
   create-plan <plan_id> --dest <slug> --start <d> --end <d> --airport <IATA> [--region ..] [--nights N]  Create a fast-path plan\n\
   set-dates <start> <end> [reason]\n\
+  add-document <doc_key> --kind K --label EN --label-zh ZH --file PATH [--day N]... | remove-document <doc_key>\n\
+  notes [--plan-id P [--day N]] | note show|add|update|delete|add-image|delete-image|purge-deleted | note-share <id>|deactivate|clear   Travel notes (independent of plans; see `note --help`)\n\
   set-day-theme <day> [theme] [--zh \"<zh>\"]\n\
   scaffold-itinerary | populate-itinerary | swap-days <dayA> <dayB> | add-day-variant | set-day-variant-label | remove-day-variant\n\
   add-activity <day> <session> <title> [--after <id|title>] [--zh \"<zh>\"] [...]\n\
@@ -1089,10 +1245,23 @@ ITINERARY EDITS (mutations — audited; most take [--dest slug])\n\
   reorder-activities <day> <session> <id|title> ...\n\
   move-activity <day> <from-session> <to-session> <id|title> [--to-day N]\n\
   set-meals <day> <session> --meal \"<text>\" [--meal ...] [--zh \"<zh>\" ...]\n\
+  add-meal <day> <session> --meal \"<text>\" [--recommended]  Append one meal, nothing replaced (audited)\n\
+  set-meal <day> <session> <text-match> --meal \"<new text>\"  Change ONE meal in place (audited)\n\
+  set-activity-notes <day> <session> <id|title> --notes \"<t>\" | --clear  Edit notes in place; id/poi_id kept (audited)\n\
+  update-activity <day> <session> <id|title> [--title --area --station --duration --start --end --fixed --priority --notes|--append-notes --requested-by] [--clear f,..]  Edit any activity field in place (audited)\n\
+  set-activity-geocode <day> <session> <id|title> (--lat <f> --lon <f> [--source <t>] | --clear)  Pin one activity on the day map (no route segment)\n\
+  clear-meals <day> <session> [--dest <slug>]  Delete every meal of one session (audited)\n\
+  record-activity <day> <session> <id|title> done|skipped [--note \"<t>\"]  Mark what actually happened (audited)\n\
+  record-meal <day> <session> <text-match> done|skipped [--note \"<t>\"]  Mark one meal (audited)\n\
+  record-leg <day> <sort_order> done|skipped [--note \"<t>\"]  Mark one route segment (audited)\n\
+  record-session <day> <session> --zh \"<t>\" | --clear  Session ZH actual summary (audited)\n\
+  clear-record activity|meal|leg <day> ... <key>  Reset record_status + record_note to NULL (audited)\n\
   confirm-recommendations [--day N] [--session s] [--kind activity|meal|route]  Flip AI-recommended → confirmed\n\
   derive-routes [--day N] [--dest <slug>]  Derive ai_recommended transit route segments from activity stations\n\
   set-tod-focus | set-tod-time-range | set-tod-zh <day> <session> [...]\n\
   set-route-segment | set-route-segments-bulk <day> --seg \"from|to|mode[|...]\"\n\
+  update-route-segment <day> <sort_order> [--from --to --mode --duration --start-time --notes|--append-notes --via \"lat,lon;..\"] [--clear f,..|via]  Partial edit of one segment (keeps source)\n\
+  delete-route-segment <day> <sort_order>  Delete one segment + renumber later ones\n\
   set-flight | set-hotel | set-accommodation --hotel <name> --room-type <type> [--price <twd>] | clear-accommodation --hotel <name> | set-airport-transfer | mark-booked | sync-bookings\n\
 \n\
 SHOP / OFFERS\n\
@@ -1109,9 +1278,10 @@ VALIDATE / CHECKS\n\
   set-poi-coords <slug> <poi_id> <lat> <lon>  (geocode a POI; global/slug-keyed, no --plan-id)\n\
   set-poi-title <slug> <poi_id> <title> [--segments]  (rename a POI title, optionally matching segment labels too)\n\
   set-place-geocode \"<place>\" --lat N --lon N (--dest slug|--context ctx)  (manually pin a label Nominatim can't resolve)\n\
-  road-leg {{list|refetch --from <p|lat,lon> --to <p|lat,lon> [--via a;b] [--dest slug]}}  (OSRM road cache; --via forces a specific road)\n\
+  road-leg {{list|refetch --from <p|lat,lon> --to <p|lat,lon> [--via a;b] [--dest slug] | refetch --segment <day> <sort_order>}}  (OSRM road cache; --via forces a specific road; --segment uses the stored endpoints + via)\n\
   add-transit | add-omiyage | query-omiyage | omiyage-worklist  (slug-keyed reference data; no --plan-id)\n\
-  set-clothing-tip <tip_id> --kind <k> [--threshold N] --sort N --zh <t> --en <t>  (dashboard clothing-advice band; global, no --plan-id)\n\
+  set-clothing-tip <tip_id> --kind <k> [--threshold N] --sort N --zh <t> --en <t> [--item \"<zh>|<en>\"]...  (dashboard clothing-advice band + its packing items; global, no --plan-id)\n\
+  set-weather-provider <provider_id> --name-zh <t> --name-en <t> --url <u> --license <t> | weather-providers  (weather attribution shown on day cards; global, no --plan-id)\n\
   add-accommodation | update-accommodation --id <id> [--image-url u] [--booking-url u] | delete-accommodation --id <id>  (domestic stay reference data; no --plan-id)\n\
   add-accommodation-image --id <id> --url <u> [--label t] | delete-accommodation-image --id <id> (--url u | --all)  (candidate gallery; no --plan-id)\n\
   set-accommodation-rating --id <id> --source <s> --score <n> [--reviews N] [--clear]  (per-source guest rating; no --plan-id)\n\

@@ -11,6 +11,7 @@
 //! populate → swap), each byte-identical to the inline SQL it replaces and gated by a
 //! committed behavior-lock test.
 
+use crate::repo::records::{ensure_unrecorded, RecordScope};
 use libsql::Connection;
 
 /// One day of the scaffolded skeleton. `morning_transit`/`evening_transit` are the derived
@@ -35,6 +36,9 @@ pub async fn replace_skeleton(
     days: &[SkeletonDay],
     now: &str,
 ) -> Result<(), String> {
+    // Trip-record guard (spec X3): scaffold --force wipes the whole destination —
+    // refuse while ANY row (or session summary) of it is recorded.
+    ensure_unrecorded(conn, plan_id, destination, RecordScope::Destination).await?;
     // Stale child rows first (FK-free, so order is just for cleanliness).
     conn.execute(
         "DELETE FROM activity_tags WHERE activity_id IN \
@@ -60,6 +64,7 @@ pub async fn replace_skeleton(
         "timesofday",
         "day_route_segments",
         "day_landmarks",
+        "day_weather_sessions",
         "days",
     ] {
         conn.execute(
@@ -111,34 +116,6 @@ pub async fn replace_skeleton(
             .map_err(|e| format!("timesofday INSERT failed: {e}"))?;
         }
     }
-    Ok(())
-}
-
-/// `INSERT OR REPLACE` one `process_statuses` row. NOTE: this is the INSERT OR REPLACE variant
-/// used by `scaffold_itinerary::set_process_status` — distinct from the ON CONFLICT upsert in
-/// [`crate::repo::process_statuses::upsert`]. SQL copied verbatim; caller passes `now`.
-pub async fn upsert_process_status_replace(
-    conn: &Connection,
-    plan_id: &str,
-    destination: &str,
-    process_id: &str,
-    status: &str,
-    now: &str,
-) -> Result<(), String> {
-    conn.execute(
-        "INSERT OR REPLACE INTO process_statuses \
-            (plan_id, destination, process_id, status, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        libsql::params![
-            plan_id.to_string(),
-            destination.to_string(),
-            process_id.to_string(),
-            status.to_string(),
-            now.to_string()
-        ],
-    )
-    .await
-    .map_err(|e| format!("process_statuses UPSERT failed: {e}"))?;
     Ok(())
 }
 
@@ -310,6 +287,36 @@ pub async fn replace_session_activities_zh(
     Ok(())
 }
 
+/// DELETE every `session_meals` row of a `(plan, dest, day, session)`; returns the number removed.
+/// Refuses first when any of those meals carries a trip record (spec X3).
+pub async fn delete_session_meals(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+    session: &str,
+) -> Result<u64, String> {
+    ensure_unrecorded(
+        conn,
+        plan_id,
+        destination,
+        RecordScope::MealsOfSession { day, session },
+    )
+    .await?;
+    conn.execute(
+        "DELETE FROM session_meals \
+         WHERE plan_id = ?1 AND destination = ?2 AND day_number = ?3 AND session_type = ?4",
+        libsql::params![
+            plan_id.to_string(),
+            destination.to_string(),
+            day,
+            session.to_string()
+        ],
+    )
+    .await
+    .map_err(|e| format!("session_meals DELETE failed: {e}"))
+}
+
 /// Ordered replace of `session_meals` for a `(plan, dest, day, session)`: DELETE all rows then
 /// re-INSERT one per meal with `sort_order` = index. SQL copied verbatim from the inline block in
 /// `set_tod::run_meals`. Caller keeps its per-meal stdout echo.
@@ -322,6 +329,15 @@ pub async fn replace_session_meals(
     meals: &[String],
     source: &str,
 ) -> Result<(), String> {
+    // Trip-record guard (spec X3): set-meals replaces the whole session — refuse
+    // while any current meal of the session is recorded.
+    ensure_unrecorded(
+        conn,
+        plan_id,
+        destination,
+        RecordScope::MealsOfSession { day, session },
+    )
+    .await?;
     conn.execute(
         "DELETE FROM session_meals \
          WHERE plan_id = ?1 AND destination = ?2 AND day_number = ?3 AND session_type = ?4",
@@ -381,8 +397,22 @@ pub async fn update_activity_field(
     value: Option<String>,
     now: &str,
 ) -> Result<(), String> {
+    // Column whitelist (trip-record Task 5 review finding): the `{field}` name is
+    // interpolated into the SQL, so it must be one of these fixed names — never
+    // a caller-supplied free string. Mirrors `update_tod_field`'s guard above.
+    let column = match field {
+        "start_time" => "start_time",
+        "end_time" => "end_time",
+        "is_fixed_time" => "is_fixed_time",
+        "booking_status" => "booking_status",
+        "booking_ref" => "booking_ref",
+        "book_by" => "book_by",
+        "booking_required" => "booking_required",
+        "notes" => "notes",
+        _ => return Err(format!("unsupported activities field: {field}")),
+    };
     let sql = format!(
-        "UPDATE activities SET {field} = ?1, updated_at = ?2 \
+        "UPDATE activities SET {column} = ?1, updated_at = ?2 \
          WHERE plan_id = ?3 AND destination = ?4 AND day_number = ?5 \
            AND session_type = ?6 AND id = ?7"
     );
@@ -403,6 +433,180 @@ pub async fn update_activity_field(
     Ok(())
 }
 
+/// Column whitelist for [`update_activity_field`]: the `{field}` interpolated into
+/// the SQL must be one of these fixed names (the audit finding behind Task 5 —
+/// the caller's field name used to reach the SQL unvalidated).
+#[cfg(test)]
+mod update_activity_field_whitelist_tests {
+    use super::*;
+
+    async fn mem_conn() -> Connection {
+        libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("in-memory db")
+            .connect()
+            .expect("connect")
+    }
+
+    async fn seed_activity(conn: &Connection) {
+        conn.execute(
+            "CREATE TABLE activities (id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, \
+             destination TEXT NOT NULL, day_number INTEGER NOT NULL, session_type TEXT NOT NULL, \
+             sort_order INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, notes TEXT, \
+             start_time TEXT, end_time TEXT, is_fixed_time INTEGER, booking_status TEXT, \
+             booking_ref TEXT, book_by TEXT, booking_required INTEGER, \
+             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO activities (id, plan_id, destination, day_number, session_type, sort_order, title) \
+             VALUES ('a1', 'p', 'd', 1, 'noon', 0, '東寺')",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_activity_field_rejects_unknown_column() {
+        let conn = mem_conn().await;
+        seed_activity(&conn).await;
+        // An attacker-typo'd / invented field must be refused BEFORE any SQL runs.
+        let err = update_activity_field(
+            &conn, "p", "d", 1, "noon", "a1", "haxor; DROP TABLE activities", None, "2026-01-01 00:00:00",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("unsupported activities field"),
+            "must reject unknown fields: {err}"
+        );
+        // The row survives.
+        let mut rows = conn
+            .query("SELECT COUNT(*) FROM activities", ())
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64>(0).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn update_activity_field_accepts_whitelisted_notes() {
+        let conn = mem_conn().await;
+        seed_activity(&conn).await;
+        update_activity_field(
+            &conn, "p", "d", 1, "noon", "a1", "notes", Some("新備註".to_string()), "2026-01-01 00:00:00",
+        )
+        .await
+        .expect("notes is whitelisted");
+        let mut rows = conn
+            .query("SELECT notes FROM activities WHERE id = 'a1'", ())
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "新備註");
+    }
+}
+
+/// APPEND one `session_meals` row at `MAX(sort_order)+1` (the `add-meal` path —
+/// append, never replace). The MAX+1 read MUST run inside the caller's
+/// transaction so a concurrent append can't take the same slot. Returns the
+/// assigned `sort_order`. Caller passes `now` for `updated_at`.
+#[allow(clippy::too_many_arguments)]
+pub async fn append_session_meal(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+    session: &str,
+    meal: &str,
+    source: &str,
+    now: &str,
+) -> Result<i64, String> {
+    let mut rows = conn
+        .query(
+            "SELECT COALESCE(MAX(sort_order), -1) AS m FROM session_meals \
+             WHERE plan_id = ?1 AND destination = ?2 AND day_number = ?3 AND session_type = ?4",
+            libsql::params![
+                plan_id.to_string(),
+                destination.to_string(),
+                day,
+                session.to_string()
+            ],
+        )
+        .await
+        .map_err(|e| format!("session_meals MAX(sort_order) query failed: {e}"))?;
+    let row = rows
+        .next()
+        .await
+        .map_err(|e| format!("session_meals MAX(sort_order) row read failed: {e}"))?
+        .ok_or("session_meals MAX(sort_order) returned no row")?;
+    let max_so: i64 = row
+        .get(0)
+        .map_err(|e| format!("session_meals MAX(sort_order) col read failed: {e}"))?;
+    let sort_order: i64 = max_so + 1;
+    conn.execute(
+        "INSERT INTO session_meals \
+            (plan_id, destination, day_number, session_type, sort_order, meal, source, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        libsql::params![
+            plan_id.to_string(),
+            destination.to_string(),
+            day,
+            session.to_string(),
+            sort_order,
+            meal.to_string(),
+            source.to_string(),
+            now.to_string()
+        ],
+    )
+    .await
+    .map_err(|e| format!("session_meals APPEND failed: {e}"))?;
+    Ok(sort_order)
+}
+
+/// UPDATE one meal's text IN PLACE (the `set-meal` path — keyed by
+/// day/session/sort_order, so the row's identity/slot never changes). Fails
+/// loud when the slot does not exist. Caller passes `now` for `updated_at`.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_session_meal_text(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+    session: &str,
+    sort_order: i64,
+    meal: &str,
+    now: &str,
+) -> Result<(), String> {
+    let n = conn
+        .execute(
+            "UPDATE session_meals SET meal = ?1, updated_at = ?2 \
+             WHERE plan_id = ?3 AND destination = ?4 AND day_number = ?5 \
+               AND session_type = ?6 AND sort_order = ?7",
+            libsql::params![
+                meal.to_string(),
+                now.to_string(),
+                plan_id.to_string(),
+                destination.to_string(),
+                day,
+                session.to_string(),
+                sort_order
+            ],
+        )
+        .await
+        .map_err(|e| format!("session_meals UPDATE failed: {e}"))?;
+    if n != 1 {
+        return Err(format!(
+            "no meal at day {day} {session} sort_order {sort_order} of plan {plan_id} ({destination})"
+        ));
+    }
+    Ok(())
+}
+
 /// UPDATE an activity's `title` (bumping `updated_at`), optionally also clearing `poi_id` to NULL.
 /// SQL copied verbatim from `set_activity::run_title` — `clear_poi` selects between the two branches
 /// (clear-poi when the title actually changed AND the row had a poi_id). Caller passes `now`.
@@ -416,19 +620,28 @@ pub async fn update_activity_title(
     activity_id: &str,
     new_title: &str,
     clear_poi: bool,
+    require_unrecorded: bool,
     now: &str,
 ) -> Result<(), String> {
+    // `require_unrecorded` makes the trip-record guard atomic with the write: the UPDATE itself
+    // re-checks `record_status IS NULL`, so a record-activity landing between the caller's
+    // check and this write cannot be bypassed (0 rows -> fail loud, nothing written).
+    let guard = if require_unrecorded { " AND record_status IS NULL" } else { "" };
     let update_sql = if clear_poi {
-        "UPDATE activities SET title = ?1, poi_id = NULL, updated_at = ?2 \
-         WHERE plan_id = ?3 AND destination = ?4 AND day_number = ?5 \
-           AND session_type = ?6 AND id = ?7"
+        format!(
+            "UPDATE activities SET title = ?1, poi_id = NULL, updated_at = ?2 \
+             WHERE plan_id = ?3 AND destination = ?4 AND day_number = ?5 \
+               AND session_type = ?6 AND id = ?7{guard}"
+        )
     } else {
-        "UPDATE activities SET title = ?1, updated_at = ?2 \
-         WHERE plan_id = ?3 AND destination = ?4 AND day_number = ?5 \
-           AND session_type = ?6 AND id = ?7"
+        format!(
+            "UPDATE activities SET title = ?1, updated_at = ?2 \
+             WHERE plan_id = ?3 AND destination = ?4 AND day_number = ?5 \
+               AND session_type = ?6 AND id = ?7{guard}"
+        )
     };
-    conn.execute(
-        update_sql,
+    let n = conn.execute(
+        &update_sql,
         libsql::params![
             new_title.to_string(),
             now.to_string(),
@@ -441,6 +654,229 @@ pub async fn update_activity_title(
     )
     .await
     .map_err(|e| format!("activities UPDATE title failed: {e}"))?;
+    if require_unrecorded && n == 0 {
+        return Err(format!(
+            "activity {activity_id} now carries a trip record (or moved); refusing to change its \
+             title — use `record-activity` to change the note, or `clear-record` first"
+        ));
+    }
+    Ok(())
+}
+
+/// The editable columns of one `activities` row (`update-activity`, spec 2026-11-19 §1).
+/// `id`, `sort_order`, `booking_*`, `record_*`, `source` and `cost_estimate` are deliberately
+/// absent: this command never touches them. `poi_id` is carried read-only so the caller can
+/// apply the title-change poi-clear rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityRow {
+    pub title: String,
+    pub area: Option<String>,
+    pub nearest_station: Option<String>,
+    pub duration_min: Option<i64>,
+    pub start_time: Option<String>,
+    pub end_time: Option<String>,
+    pub is_fixed_time: bool,
+    pub priority: String,
+    pub notes: Option<String>,
+    pub poi_id: Option<String>,
+    /// Who asked for this stop (1-16 chars, validated by the CLI); NULL = nobody.
+    pub requested_by: Option<String>,
+}
+
+/// Partial update for [`ActivityRow`]. Outer `Option` = was the field given; inner `Option`
+/// (nullable columns only) = set a value (`Some`) or clear to NULL (`None`).
+/// `title`, `is_fixed_time` and `priority` are NOT NULL, so they cannot be cleared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivityPatch {
+    pub title: Option<String>,
+    pub area: Option<Option<String>>,
+    pub nearest_station: Option<Option<String>>,
+    pub duration_min: Option<Option<i64>>,
+    pub start_time: Option<Option<String>>,
+    pub end_time: Option<Option<String>>,
+    pub is_fixed_time: Option<bool>,
+    pub priority: Option<String>,
+    pub notes: Option<Option<String>>,
+    /// `--append-notes`: merged into the CURRENT stored notes inside the caller's
+    /// transaction (see [`ActivityPatch::apply`]); mutually exclusive with `notes`.
+    pub append_notes: Option<String>,
+    pub requested_by: Option<Option<String>>,
+}
+
+impl ActivityPatch {
+    /// True when no field was given.
+    pub fn is_empty(&self) -> bool {
+        *self == ActivityPatch::default()
+    }
+
+    /// The row as it would look after the patch (pure; `poi_id` is left as-is).
+    /// `Err` only for an empty `--append-notes` text. An append whose lines are
+    /// already present leaves `notes` unchanged (= "No change" via the diff).
+    pub fn apply(&self, row: &ActivityRow) -> Result<ActivityRow, String> {
+        let notes = match &self.append_notes {
+            Some(add) => crate::repo::text_merge::append_note(row.notes.as_deref(), add, "\n")?
+                .or_else(|| row.notes.clone()),
+            None => self.notes.clone().unwrap_or_else(|| row.notes.clone()),
+        };
+        Ok(ActivityRow {
+            title: self.title.clone().unwrap_or_else(|| row.title.clone()),
+            area: self.area.clone().unwrap_or_else(|| row.area.clone()),
+            nearest_station: self
+                .nearest_station
+                .clone()
+                .unwrap_or_else(|| row.nearest_station.clone()),
+            duration_min: self.duration_min.unwrap_or(row.duration_min),
+            start_time: self.start_time.clone().unwrap_or_else(|| row.start_time.clone()),
+            end_time: self.end_time.clone().unwrap_or_else(|| row.end_time.clone()),
+            is_fixed_time: self.is_fixed_time.unwrap_or(row.is_fixed_time),
+            priority: self.priority.clone().unwrap_or_else(|| row.priority.clone()),
+            notes,
+            poi_id: row.poi_id.clone(),
+            requested_by: self
+                .requested_by
+                .clone()
+                .unwrap_or_else(|| row.requested_by.clone()),
+        })
+    }
+}
+
+/// Field-by-field differences `(column, from, to)` between two rows, with NULL rendered as
+/// `None`. Order is fixed (title, area, nearest_station, duration_min, start_time, end_time,
+/// is_fixed_time, priority, notes, poi_id, requested_by). Empty = the patch is a no-op.
+pub fn activity_row_diff(
+    before: &ActivityRow,
+    after: &ActivityRow,
+) -> Vec<(&'static str, Option<String>, Option<String>)> {
+    let mut out = Vec::new();
+    let mut push = |col: &'static str, a: Option<String>, b: Option<String>| {
+        if a != b {
+            out.push((col, a, b));
+        }
+    };
+    push("title", Some(before.title.clone()), Some(after.title.clone()));
+    push("area", before.area.clone(), after.area.clone());
+    push(
+        "nearest_station",
+        before.nearest_station.clone(),
+        after.nearest_station.clone(),
+    );
+    push(
+        "duration_min",
+        before.duration_min.map(|d| d.to_string()),
+        after.duration_min.map(|d| d.to_string()),
+    );
+    push("start_time", before.start_time.clone(), after.start_time.clone());
+    push("end_time", before.end_time.clone(), after.end_time.clone());
+    push(
+        "is_fixed_time",
+        Some(before.is_fixed_time.to_string()),
+        Some(after.is_fixed_time.to_string()),
+    );
+    push("priority", Some(before.priority.clone()), Some(after.priority.clone()));
+    push("notes", before.notes.clone(), after.notes.clone());
+    push("poi_id", before.poi_id.clone(), after.poi_id.clone());
+    push(
+        "requested_by",
+        before.requested_by.clone(),
+        after.requested_by.clone(),
+    );
+    out
+}
+
+/// Read the editable columns of one activity, pinned to the (day, session) it was matched in.
+pub async fn read_activity_row(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+    session: &str,
+    activity_id: &str,
+) -> Result<Option<ActivityRow>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT title, area, nearest_station, duration_min, start_time, end_time, \
+                    is_fixed_time, priority, notes, poi_id, requested_by \
+             FROM activities WHERE plan_id = ?1 AND destination = ?2 AND id = ?3 \
+               AND day_number = ?4 AND session_type = ?5",
+            libsql::params![
+                plan_id.to_string(),
+                destination.to_string(),
+                activity_id.to_string(),
+                day,
+                session.to_string()
+            ],
+        )
+        .await
+        .map_err(|e| format!("activities row read failed: {e}"))?;
+    let Some(row) = rows.next().await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let g = |e: libsql::Error| e.to_string();
+    Ok(Some(ActivityRow {
+        title: row.get::<String>(0).map_err(g)?,
+        area: row.get::<Option<String>>(1).map_err(g)?,
+        nearest_station: row.get::<Option<String>>(2).map_err(g)?,
+        duration_min: row.get::<Option<i64>>(3).map_err(g)?,
+        start_time: row.get::<Option<String>>(4).map_err(g)?,
+        end_time: row.get::<Option<String>>(5).map_err(g)?,
+        is_fixed_time: row.get::<i64>(6).map_err(g)? != 0,
+        priority: row.get::<String>(7).map_err(g)?,
+        notes: row.get::<Option<String>>(8).map_err(g)?,
+        poi_id: row.get::<Option<String>>(9).map_err(g)?,
+        requested_by: row.get::<Option<String>>(10).map_err(g)?,
+    }))
+}
+
+/// Write the merged `row` back with ONE UPDATE (fixed column names, every value bound,
+/// `poi_id` included so a title-change poi clear is part of the same write), bumping
+/// `updated_at`. Pinned to `(day, session, id)`: if the row moved since it was matched,
+/// 0 rows change and this fails loud instead of updating under a stale position.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_activity_fields(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+    session: &str,
+    activity_id: &str,
+    row: &ActivityRow,
+    now: &str,
+) -> Result<(), String> {
+    let n = conn
+        .execute(
+            "UPDATE activities SET title = ?1, area = ?2, nearest_station = ?3, duration_min = ?4, \
+               start_time = ?5, end_time = ?6, is_fixed_time = ?7, priority = ?8, notes = ?9, \
+               poi_id = ?10, updated_at = ?11, requested_by = ?12 \
+             WHERE plan_id = ?13 AND destination = ?14 AND day_number = ?15 \
+               AND session_type = ?16 AND id = ?17",
+            libsql::params![
+                row.title.clone(),
+                row.area.clone(),
+                row.nearest_station.clone(),
+                row.duration_min,
+                row.start_time.clone(),
+                row.end_time.clone(),
+                row.is_fixed_time as i64,
+                row.priority.clone(),
+                row.notes.clone(),
+                row.poi_id.clone(),
+                now.to_string(),
+                row.requested_by.clone(),
+                plan_id.to_string(),
+                destination.to_string(),
+                day,
+                session.to_string(),
+                activity_id.to_string()
+            ],
+        )
+        .await
+        .map_err(|e| format!("activities UPDATE failed: {e}"))?;
+    if n == 0 {
+        return Err(format!(
+            "activity {activity_id} not found in D{day}/{session} of plan {plan_id} ({destination}) \
+             (moved or deleted meanwhile?)"
+        ));
+    }
     Ok(())
 }
 
@@ -455,6 +891,14 @@ pub async fn delete_activity(
     session: &str,
     activity_id: &str,
 ) -> Result<(), String> {
+    // Trip-record guard (spec X3): a recorded activity is history — refuse.
+    ensure_unrecorded(
+        conn,
+        plan_id,
+        destination,
+        RecordScope::Activity { id: activity_id },
+    )
+    .await?;
     conn.execute(
         "DELETE FROM activities \
          WHERE plan_id = ?1 AND destination = ?2 AND day_number = ?3 \
@@ -493,6 +937,40 @@ pub async fn move_activity(
     to_session: &str,
     new_sort: i64,
 ) -> Result<(), String> {
+    // Trip-record guard (spec X4): a recorded activity may move WITHIN its day
+    // (re-sessioning keeps the record with its day), but never ACROSS days —
+    // the record belongs to the day it happened on.
+    let current_day: i64 = {
+        let mut rows = conn
+            .query(
+                "SELECT day_number FROM activities \
+                 WHERE plan_id = ?1 AND destination = ?2 AND id = ?3",
+                libsql::params![
+                    plan_id.to_string(),
+                    destination.to_string(),
+                    activity_id.to_string()
+                ],
+            )
+            .await
+            .map_err(|e| format!("activities day read failed: {e}"))?;
+        let row = rows
+            .next()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!("activity {activity_id} not found in plan {plan_id} ({destination})")
+            })?;
+        row.get(0).map_err(|e| format!("activities day col read failed: {e}"))?
+    };
+    if current_day != to_day {
+        ensure_unrecorded(
+            conn,
+            plan_id,
+            destination,
+            RecordScope::Activity { id: activity_id },
+        )
+        .await?;
+    }
     // Re-key the row by id; every other column (poi_id, booking_*, tags via the
     // separate activity_tags table keyed on activity_id) is preserved untouched.
     conn.execute(
@@ -564,13 +1042,21 @@ pub async fn insert_activity(
     notes: Option<String>,
     source: &str,
     now: &str,
+    requested_by: Option<String>,
+    geo: Option<ActivityGeo>,
 ) -> Result<(), String> {
+    let (lat, lon, geo_source) = match geo {
+        Some(g) => (Some(g.lat), Some(g.lon), g.source),
+        None => (None, None, None),
+    };
     conn.execute(
         "INSERT INTO activities \
             (id, plan_id, destination, day_number, session_type, sort_order, \
              title, area, nearest_station, duration_min, start_time, end_time, \
-             is_fixed_time, priority, notes, source, booking_required, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, ?17)",
+             is_fixed_time, priority, notes, source, booking_required, updated_at, \
+             requested_by, lat, lon, geo_source) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, ?17, \
+                 ?18, ?19, ?20, ?21)",
         libsql::params![
             activity_id.to_string(),
             plan_id.to_string(),
@@ -588,11 +1074,106 @@ pub async fn insert_activity(
             priority.to_string(),
             notes,
             source.to_string(),
-            now.to_string()
+            now.to_string(),
+            requested_by,
+            lat,
+            lon,
+            geo_source
         ],
     )
     .await
     .map_err(|e| format!("activities INSERT failed: {e}"))?;
+    Ok(())
+}
+
+/// A map pin carried by an activity row itself (spec 2026-11-20 §2.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivityGeo {
+    pub lat: f64,
+    pub lon: f64,
+    /// Free-text provenance (e.g. "OSM node 123"); no constraint.
+    pub source: Option<String>,
+}
+
+/// Read one activity's pin (None = no coordinates), pinned to its `(day, session)`.
+/// `Err` when the activity is not there.
+pub async fn read_activity_geo(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+    session: &str,
+    activity_id: &str,
+) -> Result<Option<ActivityGeo>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT lat, lon, geo_source FROM activities \
+             WHERE plan_id = ?1 AND destination = ?2 AND id = ?3 \
+               AND day_number = ?4 AND session_type = ?5",
+            libsql::params![
+                plan_id.to_string(),
+                destination.to_string(),
+                activity_id.to_string(),
+                day,
+                session.to_string()
+            ],
+        )
+        .await
+        .map_err(|e| format!("activities geo read failed: {e}"))?;
+    let row = rows
+        .next()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("activity {activity_id} not found in D{day}/{session}"))?;
+    let g = |e: libsql::Error| e.to_string();
+    let lat = row.get::<Option<f64>>(0).map_err(g)?;
+    let lon = row.get::<Option<f64>>(1).map_err(g)?;
+    let source = row.get::<Option<String>>(2).map_err(g)?;
+    Ok(match (lat, lon) {
+        (Some(lat), Some(lon)) => Some(ActivityGeo { lat, lon, source }),
+        _ => None,
+    })
+}
+
+/// Set (`Some`) or clear (`None`) one activity's pin with ONE UPDATE (fixed column
+/// names, every value bound). Does not touch `updated_at` — a pin is map metadata.
+/// Pinned to `(day, session, id)`: 0 rows changed fails loud.
+pub async fn set_activity_geocode(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+    session: &str,
+    activity_id: &str,
+    geo: Option<&ActivityGeo>,
+) -> Result<(), String> {
+    let (lat, lon, source) = match geo {
+        Some(g) => (Some(g.lat), Some(g.lon), g.source.clone()),
+        None => (None, None, None),
+    };
+    let n = conn
+        .execute(
+            "UPDATE activities SET lat = ?1, lon = ?2, geo_source = ?3 \
+             WHERE plan_id = ?4 AND destination = ?5 AND day_number = ?6 \
+               AND session_type = ?7 AND id = ?8",
+            libsql::params![
+                lat,
+                lon,
+                source,
+                plan_id.to_string(),
+                destination.to_string(),
+                day,
+                session.to_string(),
+                activity_id.to_string()
+            ],
+        )
+        .await
+        .map_err(|e| format!("activities geocode UPDATE failed: {e}"))?;
+    if n == 0 {
+        return Err(format!(
+            "activity {activity_id} not found in D{day}/{session} of plan {plan_id} ({destination})"
+        ));
+    }
     Ok(())
 }
 
@@ -1193,6 +1774,10 @@ pub async fn swap_session_day_numbers(
     day_a: i64,
     day_b: i64,
 ) -> Result<(), String> {
+    // Trip-record guard (spec X4): swapping re-keys BOTH days' content — refuse
+    // while either day holds any record (rows or session summaries).
+    ensure_unrecorded(conn, plan_id, destination, RecordScope::Day { day: day_a }).await?;
+    ensure_unrecorded(conn, plan_id, destination, RecordScope::Day { day: day_b }).await?;
     const SESSION_TABLES: &[&str] = &[
         "timesofday",
         "activities",
@@ -1202,6 +1787,10 @@ pub async fn swap_session_day_numbers(
         // content; leaving them behind strands the old day's route on the swapped day.
         "day_route_segments",
         "day_landmarks",
+        // Per-segment via points are keyed by (day_number, sort_order) of their
+        // segment: they must move with the segment, or the swapped day inherits the
+        // other day's via geometry (spec §5, review H4).
+        "day_route_segment_via",
     ];
     const TMP: i64 = -999_999;
     for table in SESSION_TABLES {
@@ -1238,8 +1827,8 @@ async fn repoint_day_number(
 
 // ─────────────────────────────────────────────────────────────────
 // set_day_weather domain write (migrated from weather.rs::write_day_weather).
-// The LAST inline-SQL domain write. SQL is verbatim; weather_source_id='open_meteo'
-// is a SQL LITERAL (not bound); updated_at binds the caller-supplied now_db;
+// The LAST inline-SQL domain write. SQL is verbatim; weather_source_id is bound
+// (?9, the caller's provider id); updated_at binds the caller-supplied now_db;
 // weather_sourced_at binds a param. The audit triad (events + record_operation)
 // and the open-meteo fetch remain untouched in weather.rs.
 #[allow(clippy::too_many_arguments)]
@@ -1255,6 +1844,7 @@ pub async fn set_day_weather(
     feels_like_high_c: Option<f64>,
     precipitation_pct: Option<f64>,
     weather_code: i64,
+    source_id: &str,
     sourced_at: &str,
     now_db: &str,
 ) -> Result<(), String> {
@@ -1262,9 +1852,9 @@ pub async fn set_day_weather(
         "UPDATE days SET \
             weather_label = ?1, temp_low_c = ?2, temp_high_c = ?3, \
             feels_like_low_c = ?4, feels_like_high_c = ?5, precipitation_pct = ?6, \
-            weather_code = ?7, weather_source_id = 'open_meteo', weather_sourced_at = ?8, \
-            updated_at = ?9 \
-         WHERE plan_id = ?10 AND destination = ?11 AND day_number = ?12",
+            weather_code = ?7, weather_source_id = ?8, weather_sourced_at = ?9, \
+            updated_at = ?10 \
+         WHERE plan_id = ?11 AND destination = ?12 AND day_number = ?13",
         libsql::params![
             weather_label.to_string(),
             temp_low_c,
@@ -1273,6 +1863,7 @@ pub async fn set_day_weather(
             feels_like_high_c,
             precipitation_pct,
             weather_code,
+            source_id.to_string(),
             sourced_at.to_string(),
             now_db.to_string(),
             plan_id.to_string(),
@@ -1283,4 +1874,177 @@ pub async fn set_day_weather(
     .await
     .map_err(|e| format!("days weather UPDATE failed: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod update_activity_fields_tests {
+    use super::*;
+
+    fn row() -> ActivityRow {
+        ActivityRow {
+            title: "鼻頭角".into(),
+            area: None,
+            nearest_station: Some("龍洞".into()),
+            duration_min: Some(60),
+            start_time: Some("09:00".into()),
+            end_time: None,
+            is_fixed_time: false,
+            priority: "want".into(),
+            notes: Some("n".into()),
+            poi_id: Some("poi1".into()),
+            requested_by: Some("Ping".into()),
+        }
+    }
+
+    #[test]
+    fn apply_only_changes_given_fields() {
+        let r = row();
+        let p = ActivityPatch {
+            duration_min: Some(Some(45)),
+            area: Some(Some("鼻頭".into())),
+            ..Default::default()
+        };
+        let a = p.apply(&r).unwrap();
+        assert_eq!(a.duration_min, Some(45));
+        assert_eq!(a.area.as_deref(), Some("鼻頭"));
+        assert_eq!(a.nearest_station, r.nearest_station);
+        assert_eq!(a.start_time, r.start_time);
+        assert_eq!(a.poi_id, r.poi_id);
+    }
+
+    #[test]
+    fn apply_clear_sets_null_and_empty_patch_is_noop() {
+        let r = row();
+        let p = ActivityPatch {
+            start_time: Some(None),
+            notes: Some(None),
+            ..Default::default()
+        };
+        let a = p.apply(&r).unwrap();
+        assert_eq!(a.start_time, None);
+        assert_eq!(a.notes, None);
+        assert!(ActivityPatch::default().is_empty());
+        assert!(!p.is_empty());
+        assert!(activity_row_diff(&r, &ActivityPatch::default().apply(&r).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn diff_reports_changed_columns_in_fixed_order() {
+        let r = row();
+        let a = ActivityPatch {
+            notes: Some(None),
+            duration_min: Some(Some(45)),
+            is_fixed_time: Some(true),
+            ..Default::default()
+        }
+        .apply(&r)
+        .unwrap();
+        let d = activity_row_diff(&r, &a);
+        let cols: Vec<&str> = d.iter().map(|(c, _, _)| *c).collect();
+        assert_eq!(cols, ["duration_min", "is_fixed_time", "notes"]);
+        let mut with_poi = a.clone();
+        with_poi.poi_id = None;
+        let d2 = activity_row_diff(&r, &with_poi);
+        assert_eq!(d2.last().unwrap().0, "poi_id");
+        assert_eq!(d2.last().unwrap().1.as_deref(), Some("poi1"));
+        assert_eq!(d2.last().unwrap().2, None);
+        assert_eq!(d[0].1.as_deref(), Some("60"));
+        assert_eq!(d[0].2.as_deref(), Some("45"));
+        assert_eq!(d[2].2, None);
+    }
+
+    #[tokio::test]
+    async fn read_and_update_roundtrip_keeps_untouched_columns() {
+        let conn = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .unwrap()
+            .connect()
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE activities (id TEXT, plan_id TEXT, destination TEXT, title TEXT, area TEXT, \
+             nearest_station TEXT, duration_min INTEGER, start_time TEXT, end_time TEXT, \
+             is_fixed_time INTEGER, priority TEXT, notes TEXT, poi_id TEXT, sort_order INTEGER, \
+             record_status TEXT, updated_at TEXT, day_number INTEGER, session_type TEXT, \
+             requested_by TEXT, lat REAL, lon REAL, geo_source TEXT)",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO activities VALUES ('a','p','d','鼻頭角',NULL,'龍洞',60,'09:00',NULL,0,'want','n','poi1',7,'done','old',1,'morning','Ping',NULL,NULL,NULL)",
+            (),
+        )
+        .await
+        .unwrap();
+        let before = read_activity_row(&conn, "p", "d", 1, "morning", "a").await.unwrap().unwrap();
+        assert_eq!(before, row());
+        let after = ActivityPatch {
+            duration_min: Some(Some(45)),
+            start_time: Some(None),
+            ..Default::default()
+        }
+        .apply(&before)
+        .unwrap();
+        update_activity_fields(&conn, "p", "d", 1, "morning", "a", &after, "now").await.unwrap();
+        let got = read_activity_row(&conn, "p", "d", 1, "morning", "a").await.unwrap().unwrap();
+        assert_eq!(got.duration_min, Some(45));
+        assert_eq!(got.start_time, None);
+        assert_eq!(got.poi_id.as_deref(), Some("poi1"));
+        // untouched columns outside the editable set
+        let mut r = conn.query("SELECT sort_order, record_status, updated_at FROM activities", ()).await.unwrap();
+        let x = r.next().await.unwrap().unwrap();
+        assert_eq!(x.get::<i64>(0).unwrap(), 7);
+        assert_eq!(x.get::<String>(1).unwrap(), "done");
+        assert_eq!(x.get::<String>(2).unwrap(), "now");
+        // poi_id is part of the same write
+        let mut no_poi = got.clone();
+        no_poi.poi_id = None;
+        update_activity_fields(&conn, "p", "d", 1, "morning", "a", &no_poi, "now2").await.unwrap();
+        assert_eq!(read_activity_row(&conn, "p", "d", 1, "morning", "a").await.unwrap().unwrap().poi_id, None);
+        // stale position (row moved to another session) or unknown id: fail loud, nothing written
+        assert!(update_activity_fields(&conn, "p", "d", 1, "noon", "a", &got, "n").await.is_err());
+        assert!(update_activity_fields(&conn, "p", "d", 2, "morning", "a", &got, "n").await.is_err());
+        assert!(update_activity_fields(&conn, "p", "d", 1, "morning", "zz", &got, "n").await.is_err());
+        assert!(read_activity_row(&conn, "p", "d", 1, "noon", "a").await.unwrap().is_none());
+        let after_fail = read_activity_row(&conn, "p", "d", 1, "morning", "a").await.unwrap().unwrap();
+        assert_eq!(after_fail.poi_id, None);
+        assert_eq!(after_fail.duration_min, Some(45));
+    }
+}
+
+#[cfg(test)]
+mod update_activity_title_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn require_unrecorded_makes_the_record_guard_atomic_with_the_write() {
+        let conn = libsql::Builder::new_local(":memory:").build().await.unwrap().connect().unwrap();
+        conn.execute(
+            "CREATE TABLE activities (id TEXT, plan_id TEXT, destination TEXT, day_number INTEGER, \
+             session_type TEXT, title TEXT, poi_id TEXT, record_status TEXT, updated_at TEXT)",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO activities VALUES ('rec','p','d',1,'noon','東寺','poi','done','x'), \
+             ('plain','p','d',1,'noon','鼻頭角','poi',NULL,'x')",
+            (),
+        )
+        .await
+        .unwrap();
+        // guard on a recorded row: Err and nothing changes (title AND poi_id)
+        let e = update_activity_title(&conn, "p", "d", 1, "noon", "rec", "別處", true, true, "n")
+            .await
+            .unwrap_err();
+        assert!(e.contains("record-activity"), "{e}");
+        let mut r = conn.query("SELECT title, poi_id FROM activities WHERE id='rec'", ()).await.unwrap();
+        let row = r.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "東寺");
+        assert_eq!(row.get::<String>(1).unwrap(), "poi");
+        // unrecorded row passes; unguarded same-title rewrite of a recorded row still works
+        update_activity_title(&conn, "p", "d", 1, "noon", "plain", "野柳", true, true, "n").await.unwrap();
+        update_activity_title(&conn, "p", "d", 1, "noon", "rec", "東寺", false, false, "n").await.unwrap();
+    }
 }

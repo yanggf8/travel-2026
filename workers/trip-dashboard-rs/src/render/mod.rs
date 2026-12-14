@@ -4,6 +4,9 @@ pub mod auth;
 pub mod day;
 pub mod index;
 pub mod map;
+pub mod now;
+pub mod notes;
+pub mod offline;
 pub mod session;
 pub mod share;
 pub mod summary;
@@ -57,15 +60,27 @@ fn page_with_body_attrs(title: &str, body: &str, lang: &str, body_attrs: &str) -
 /// it rendered the owner view (owner chrome present — only an owner session
 /// gets it) or the token viewer view. Read by `travel verify-site` to confirm
 /// it is looking at the right plan through the viewer's eyes.
-fn plan_body_attrs(plan_id: &str, owner_chrome: &str) -> String {
-    let view = if owner_chrome.is_empty() { "viewer" } else { "owner" };
-    format!(" data-plan-id=\"{}\" data-view=\"{view}\"", esc(plan_id))
+/// Offline markers (plan Task 2): `data-rendered-at` (UTC epoch ms — the SW's
+/// save timestamp and the banner's "saved {time}"), `data-served="net"` (the
+/// SW rewrites it to "cache"/"cache-relogin" when serving a copy), and
+/// `data-tz` (the destination zone the banner formats the save time in —
+/// omitted when the destination has none; never a guessed zone).
+fn plan_body_attrs(plan_id: &str, owner_chrome: &str, rendered_at_ms: i64, tz: &str) -> String {
+    let view = offline::view_of(owner_chrome);
+    let tz_attr = if tz.is_empty() {
+        String::new()
+    } else {
+        format!(" data-tz=\"{}\"", esc(tz))
+    };
+    format!(
+        " data-plan-id=\"{}\" data-view=\"{view}\" data-rendered-at=\"{rendered_at_ms}\" data-served=\"net\"{tz_attr}",
+        esc(plan_id)
+    )
 }
 
-/// Render a full plan page: plan overview map, booking summary, then each day card.
-/// `token` is the access token the page was loaded with — threaded into the
-/// auth-gated voucher link so a click carries the same token (else 403).
-/// `owner_chrome` is the logged-in owner top bar (copy share link); empty for viewers.
+/// Render a full plan page with no clock: the page outside any trip window
+/// (every block open, no 現在・接下來 card). See [`render_plan_at`].
+#[cfg(test)]
 pub fn render_plan(
     plan: &Plan,
     lang: &str,
@@ -73,13 +88,121 @@ pub fn render_plan(
     map_status: &map::MapStatus,
     owner_chrome: &str,
 ) -> String {
+    render_plan_at(plan, lang, token, map_status, owner_chrome, None, 0)
+}
+
+/// Render a full plan page at `clock` (destination-local now, or the `?at=` pin).
+///
+/// Page order (user request 2026-11-12 — mid-trip on a phone the reader could
+/// not find things): 目錄 (+ search) → 現在・接下來 (during the trip only) →
+/// 常用資訊 → pending-booking alerts → the day cards → the reference group:
+/// plan maps, companion options, 預訂總表, 文件, 天氣總覽, 用餐總覽, meal
+/// alerts, transit cheat-sheet.
+///
+/// "During the trip" = the clock's date is a main day's date. Then today's
+/// day card is served open (and `data-today`), every other day collapsed.
+/// `token` is the access token the page was loaded with — threaded into the
+/// auth-gated voucher links so a click carries the same token (else 403).
+/// `owner_chrome` is the logged-in owner top bar (copy share link); empty for viewers.
+// Test/legacy signature: the router renders through `render_plan_at_with_notes`
+// (owner day-notes); every remaining caller of the bare form is a test.
+#[cfg(test)]
+pub fn render_plan_at(
+    plan: &Plan,
+    lang: &str,
+    token: Option<&str>,
+    map_status: &map::MapStatus,
+    owner_chrome: &str,
+    clock: Option<&now::Clock>,
+    rendered_at_ms: i64,
+) -> String {
+    render_plan_at_with_notes(plan, lang, token, map_status, owner_chrome, clock, None, rendered_at_ms)
+}
+
+/// [`render_plan_at`] plus the owner-only per-day travel-note entry (spec §8.1,
+/// Yang §10 Q3): `owner_day_notes` maps a day number to that day's (note id,
+/// title) pairs. The router only queries it for an owner session — it is NOT
+/// part of load_plan's viewer pipeline — and the render additionally gates the
+/// block on the owner chrome, so a viewer page never shows it even if a caller
+/// passed the map by mistake.
+pub fn render_plan_at_with_notes(
+    plan: &Plan,
+    lang: &str,
+    token: Option<&str>,
+    map_status: &map::MapStatus,
+    owner_chrome: &str,
+    clock: Option<&now::Clock>,
+    owner_day_notes: Option<&std::collections::BTreeMap<i64, Vec<(String, String)>>>,
+    rendered_at_ms: i64,
+) -> String {
     let mut body = String::new();
     if !owner_chrome.is_empty() {
         body.push_str(owner_chrome);
         body.push_str(&share::copy_script());
     }
-    // Non-meal pending-booking alerts BEFORE the summary (mirror render.ts:1388).
+    // The hidden offline save-status bar + banner, before the 目錄 — the first
+    // thing in the page body, all `hidden` until the inline script (Task 4)
+    // unhides what applies. No-JS readers never see it (SSR-first constraint).
+    body.push_str(&offline::status_bar(lang));
+    let today = clock.and_then(|c| now::trip_today(&plan.days, c));
+    let now_card = match (today, clock) {
+        (Some(day), Some(c)) => now::now_card(plan, day, c, lang, token),
+        _ => String::new(),
+    };
+    let quick = now::quick_info(plan, lang);
+    // Weather overview: built from the already-loaded days + clothing bands (no
+    // extra query); renders nothing when no day has weather. Meal overview: from
+    // the already-loaded session meals; nothing without meals. Both are built up
+    // front so the 目錄 knows whether they render.
+    let weather = day::weather_overview(&plan.days, &plan.clothing_tips, lang);
+    let meals = day::meal_overview(&plan.days, lang);
+    // 目錄 at the very top of the page (user request 2026-11-11: the page is very
+    // long on a phone): links to the blocks that actually rendered, plus
+    // collapse/expand-all and the search box.
+    body.push_str(&page_toc(
+        plan,
+        lang,
+        &TocBlocks {
+            now: !now_card.is_empty(),
+            quick: !quick.is_empty(),
+            weather: !weather.is_empty(),
+            meals: !meals.is_empty(),
+            today: today.map(|d| d.day_number),
+        },
+    ));
+    body.push_str(&now_card);
+    body.push_str(&quick);
+    // Non-meal pending-booking alerts before the day cards (actionable).
     body.push_str(&alerts::render_pending_alerts(plan, lang, false));
+    for d in &plan.days {
+        let open = match today {
+            None => day::CardOpen::Open,
+            Some(t) if t.day_number == d.day_number => day::CardOpen::Today,
+            Some(_) => day::CardOpen::Collapsed,
+        };
+        body.push_str(&day::render_with_documents_at(
+            d,
+            &plan.plan_id,
+            lang,
+            map_status,
+            &plan.clothing_tips,
+            &plan.documents,
+            token,
+            open,
+            clock,
+        ));
+        // The day's notes, owner-only: rendered right at the day they attach to.
+        if !owner_chrome.is_empty() {
+            if let Some(day_list) = owner_day_notes.and_then(|m| m.get(&d.day_number)) {
+                if !day_list.is_empty() {
+                    body.push_str(&notes::owner_day_notes_block(day_list, lang));
+                }
+            }
+        }
+    }
+    // Meal pending-booking alerts right after the day cards (mirror render.ts:1393).
+    body.push_str(&alerts::render_pending_alerts(plan, lang, true));
+    // ---- Reference group ----
     // Plan overview map ABOVE the booking summary (its own frame, never inside
     // the summary's dashed box) — user visibility request.
     body.push_str(&map::plan_map_slot(
@@ -126,21 +249,363 @@ pub fn render_plan(
         }
         body.push_str("</div>");
     }
-    body.push_str(&summary::render(plan, lang, token));
+    body.push_str(&summary::booking_summary(plan, lang, token));
+    body.push_str(&summary::documents_block(plan, lang, token));
+    body.push_str(&weather);
+    body.push_str(&meals);
+    // The transit cheat-sheet last (mirror render.ts:1394).
+    body.push_str(&alerts::render_transit_summary(plan, lang));
+    // Last in <body>: every block it restores/wires already exists. Viewer and
+    // owner pages alike; the page works fully without it.
+    body.push_str(&block_memory_script(lang));
+    page_with_body_attrs(
+        &plan.display_name,
+        &body,
+        lang,
+        &plan_body_attrs(&plan.plan_id, owner_chrome, rendered_at_ms, &plan.timezone),
+    )
+}
+
+/// Which optional blocks rendered (the 目錄 lists only those) and which main
+/// day is today (during the trip).
+struct TocBlocks {
+    now: bool,
+    quick: bool,
+    weather: bool,
+    meals: bool,
+    today: Option<i64>,
+}
+
+/// The plan page's 目錄 / Contents: plain fragment links (no JS needed) to each
+/// rendered block, in page order — 現在・接下來 and 常用資訊 (when they
+/// rendered), one chip per main day card (today's marked 今天 during the trip;
+/// variants live inside their day, no entry of their own), then the reference
+/// group: booking summary, documents, weather + meal overviews (each only when
+/// it rendered). The collapse-all / expand-all buttons and the search box are
+/// served `hidden` and un-hidden by [`BLOCK_MEMORY_SCRIPT`], so a no-JS page
+/// never shows a dead control. The floating ↑ link (pure CSS position:fixed)
+/// jumps back here from anywhere.
+fn page_toc(plan: &Plan, lang: &str, blocks: &TocBlocks) -> String {
+    let mut h = format!(
+        "<nav class=\"page-toc\" id=\"toc\" aria-label=\"{toc}\"><div class=\"toc-head\"><h2>{toc}</h2>\
+         <div class=\"toc-actions\"><button type=\"button\" class=\"toc-btn\" data-blocks=\"close\" hidden>{}</button>\
+         <button type=\"button\" class=\"toc-btn\" data-blocks=\"open\" hidden>{}</button></div></div>\
+         <div class=\"toc-search\" role=\"search\" data-l-none=\"{}\" hidden><div class=\"toc-search-row\">\
+         <input type=\"search\" class=\"toc-search-input\" placeholder=\"{}\" aria-label=\"{}\" autocomplete=\"off\" enterkeyhint=\"search\">\
+         <button type=\"button\" class=\"toc-btn toc-search-clear\" hidden>{}</button></div>\
+         <ol class=\"search-results\" aria-live=\"polite\" hidden></ol></div><ol class=\"toc-list\">",
+        esc(t("collapseAll", lang)),
+        esc(t("expandAll", lang)),
+        esc(t("searchNone", lang)),
+        esc(t("searchPlaceholder", lang)),
+        esc(t("searchLabel", lang)),
+        esc(t("searchClear", lang)),
+        toc = esc(t("toc", lang)),
+    );
+    let link = |h: &mut String, id: &str, label: &str| {
+        h.push_str(&format!("<li><a href=\"#{id}\">{}</a></li>", esc(label)));
+    };
+    if blocks.now {
+        link(&mut h, now::BLOCK_NOW, t("nowToc", lang));
+    }
+    if blocks.quick {
+        link(&mut h, now::BLOCK_QUICK, t("quickInfo", lang));
+    }
     for d in &plan.days {
-        body.push_str(&day::render_with_logistics(
-            d,
-            &plan.plan_id,
-            lang,
-            map_status,
-            &plan.clothing_tips,
+        let date = summary::date_with_weekday(&d.date, lang).unwrap_or_else(|| d.date.clone());
+        let heading = if date.is_empty() {
+            tf("dayLabel", lang, &[("day", &d.day_number.to_string())])
+        } else {
+            tf("dayHeading", lang, &[("day", &d.day_number.to_string()), ("date", &date)])
+        };
+        let theme = day::day_theme(d, lang);
+        let theme = if theme.is_empty() {
+            String::new()
+        } else {
+            format!("<span class=\"toc-day-theme\">{}</span>", esc(theme))
+        };
+        let (class, today) = if blocks.today == Some(d.day_number) {
+            (" is-today", format!("<span class=\"toc-today\">{}</span>", esc(t("today", lang))))
+        } else {
+            ("", String::new())
+        };
+        h.push_str(&format!(
+            "<li><a class=\"toc-day{class}\" href=\"#{}\"><span class=\"toc-day-n\">{today}{}</span>{theme}</a></li>",
+            day::day_block_id(d.day_number),
+            esc(&heading),
         ));
     }
-    // Meal pending-booking alerts AFTER the day cards (mirror render.ts:1393),
-    // then the transit cheat-sheet (mirror render.ts:1394).
-    body.push_str(&alerts::render_pending_alerts(plan, lang, true));
-    body.push_str(&alerts::render_transit_summary(plan, lang));
-    page_with_body_attrs(&plan.display_name, &body, lang, &plan_body_attrs(&plan.plan_id, owner_chrome))
+    link(&mut h, summary::BLOCK_SUMMARY, t("bookingSummary", lang));
+    if !plan.documents.is_empty() {
+        link(&mut h, summary::BLOCK_DOCS, t("ticketsVouchers", lang));
+    }
+    if blocks.weather {
+        link(&mut h, day::BLOCK_WEATHER, t("weatherOverview", lang));
+    }
+    if blocks.meals {
+        link(&mut h, day::BLOCK_MEALS, t("mealOverview", lang));
+    }
+    h.push_str(&format!(
+        "</ol></nav><a class=\"toc-fab\" href=\"#toc\">{}</a>",
+        esc(t("tocBack", lang))
+    ));
+    h
+}
+
+/// The ONE plan-page script (inline, no external source, ES5, emitted once at
+/// the end of <body>). Its jobs:
+///
+/// 1. **Collapse memory.** Every `details[data-block]` (now card, quick info,
+///    day cards, summary, documents, overviews) and `details.day-variant`
+///    (keyed `v<its own data-variant-day>`, stable when a sibling variant is
+///    added or removed) is restored from localStorage `trip-blocks:<data-plan-id>`
+///    (`key=1|0;…`, plain text) and saved on every `toggle` — except today's
+///    day card (`data-today`, during the trip), which always opens on load.
+///    全部收合 closes every block incl. variants; 全部展開 opens every block but
+///    leaves each variant as it is (variants are served collapsed by design).
+///    Following an in-page link opens the target block (and any closed
+///    ancestor), on click and on `hashchange` (Back/Forward). Printing opens
+///    every block (`beforeprint`) without saving and restores the screen state
+///    after (`afterprint`). Every storage access is in try/catch: no storage →
+///    session-only toggles. `<html data-no-block-memory>` (set by
+///    `travel verify-site --render` before it opens every block) stops saving,
+///    so a check never rewrites a reader's remembered state.
+/// 2. **Search** (目錄): un-hides `.toc-search`; as the reader types (≥1 CJK
+///    char or ≥2 others, debounced) it lists up to 30 `[data-search-unit]`
+///    matches (label + snippet with the match in <mark>, built with
+///    textContent — never innerHTML); a tap opens every ancestor <details>,
+///    scrolls to the unit and flashes it. Case-insensitive; full-width ASCII
+///    folds to half-width. Escape / the clear button resets.
+/// 3. **Now re-marking** (user request 2026-11-12): while the page's local date
+///    (`#sec-now[data-now-date]`) is today and the clock is not pinned by
+///    `?at=`, re-marks 現在 / 接下來 on the timeline every minute (and when the
+///    tab becomes visible) from `data-start` / `data-end` / `data-at`
+///    (destination-local minutes — the card's `data-now-tz` zone converted via
+///    `Intl`, never a hardcoded offset; any failure keeps the server-side
+///    marking), opens the new 現在 / 接下來 items and closes the ones it auto-opened before (`data-auto`; a user's own toggle clears the flag and is never undone), and shows the 明天 entry once the day's last session has ended.
+/// 4. **Offline save status / banner** (offline plan Task 4, user request
+///    2026-11-17): feature-detects and registers the same-origin `/sw.js`
+///    (Yang's approved 2026-11-17 exception — the page itself still carries
+///    exactly ONE inline script). On every online open (`data-served="net"`,
+///    no `?at=`) it reveals `#offline-status` (`data-state` `saving` →
+///    `saved` / `partial` / `kept` / `failed`; `unsupported` when the browser
+///    has no service worker or the registration rejects — never UA-sniffed),
+///    calls `navigator.storage.persist()` when present (result ignored), and
+///    after `serviceWorker.ready` sends `{type:'SAVE', url: location.href}`
+///    over a `MessageChannel` (T3's protocol), filling the reply's copy.
+///    The wait is bounded (`TD_SAVE_TIMEOUT_MS`, 60 s — the SW's SAVE has no
+///    internal timeout, so a reply that never comes must surface `failed` +
+///    retry rather than park at `saving`; a full save legitimately moves
+///    every map and PDF, so it cannot share the read path's 4 s budget) and
+///    it STARTS BEFORE `register()`: a registration that never settles also
+///    ends in `failed` + retry (R3), with `saving` already visible while the
+///    registration is pending. Each attempt carries an id (`osSeq`): a late
+///    reply from an older attempt never overwrites a newer attempt's state
+///    (and on the SW side a late older SAVE never replaces a newer copy —
+///    serialized per cache key there, `src/sw.js`). Failed assets are
+///    listed by looking the URL up among the page's `a[href]` (textContent)
+///    / `img[src]` (alt) — textContent only, never innerHTML; `partial-*`
+///    and `failed` un-hide the retry button, which re-sends SAVE. A
+///    cache-served page (`data-served="cache"` / `"cache-relogin"`) sends
+///    nothing and only reveals `#offline-banner`, its `{time}` filled from
+///    the body's `data-rendered-at` formatted in `data-tz` via
+///    `Intl.DateTimeFormat` — no zone is ever guessed; no `data-tz` → the
+///    `{time}`-less copy.
+/// 5. **Stale/today handling** (offline plan Task 4): "today" in the
+///    destination zone comes from the BODY's `data-tz` (falling back to the
+///    now card's `data-now-tz`; neither → do nothing, never guess), built
+///    from `Intl.DateTimeFormat` **formatToParts** — `format()`'s output
+///    shape is unspecified and is never compared to the SSR's strict ISO
+///    `data-date`/`data-now-date` (R3). This does NOT depend on `#sec-now`
+///    existing: trip day 1 re-opened offline after a pre-trip save has no
+///    now card and no markers at all, and today is still marked. A stale
+///    `#sec-now` (unpinned, its `data-now-date` before today) is hidden;
+///    today's day card (`section[data-date="…"] > details[data-block]`),
+///    when it lacks the markers, receives EVERY today marker the SSR emits
+///    (`data-today` on the day card, `is-today` + the `.toc-today` label on
+///    its TOC entry — the label is CREATED from the page-language
+///    `TD_TODAY` fill when no old one moves) and is opened, so exactly one
+///    `[data-today]` remains (T6's stale-day case), and the per-minute
+///    re-marking is never registered. No day card for today → only the now
+///    card is hidden, no marker is touched. When the per-minute re-marking
+///    crosses destination midnight, the whole stale/today handling re-runs
+///    instead of only treating every slot as past (`m=1e9`, R3).
+const BLOCK_MEMORY_SCRIPT: &str = r#"<script>
+(function(){
+  var d=document,de=d.documentElement,k='trip-blocks:'+(d.body.getAttribute('data-plan-id')||''),st={},els=[],ls=null,i;
+  try{ls=window.localStorage;var v=ls&&ls.getItem(k);if(v){var p=v.split(';');for(i=0;i<p.length;i++){var kv=p[i].split('=');if(kv.length===2&&kv[0])st[kv[0]]=kv[1]==='1';}}}catch(e){ls=null;}
+  function save(){if(!ls||de.hasAttribute('data-no-block-memory'))return;var o=[];for(var x in st)if(st.hasOwnProperty(x))o.push(x+'='+(st[x]?'1':'0'));try{ls.setItem(k,o.join(';'));}catch(e){}}
+  var list=d.querySelectorAll('details[data-block],details.day-variant');
+  for(i=0;i<list.length;i++){var el=list[i],b=el.getAttribute('data-block'),va=!b;if(va)b='v'+(el.getAttribute('data-variant-day')||'');els.push({el:el,k:b,v:va});if(st.hasOwnProperty(b)&&!el.hasAttribute('data-today'))el.open=st[b];}
+  d.addEventListener('toggle',function(e){if(pr)return;for(var j=0;j<els.length;j++)if(els[j].el===e.target){if(st[els[j].k]!==e.target.open){st[els[j].k]=e.target.open;save();}return;}},true);
+  var pr=null;
+  window.addEventListener('beforeprint',function(){if(pr)return;pr=[];for(var j=0;j<els.length;j++){pr.push(els[j].el.open);els[j].el.open=true;}});
+  window.addEventListener('afterprint',function(){if(!pr)return;var o=pr;for(var j=0;j<els.length;j++)els[j].el.open=o[j];setTimeout(function(){pr=null;},0);});
+  var bs=d.querySelectorAll('.toc-btn[data-blocks]');
+  for(i=0;i<bs.length;i++){bs[i].hidden=false;bs[i].addEventListener('click',function(){var op=this.getAttribute('data-blocks')==='open';for(var j=0;j<els.length;j++)if(!(op&&els[j].v))els[j].el.open=op;});}
+  function openUp(t){for(var p=t;p&&p!==d;p=p.parentNode)if(p.tagName==='DETAILS')p.open=true;}
+  function reveal(id){var t=id&&d.getElementById(id);if(!t)return null;openUp(t);var inner=t.querySelector&&t.querySelector('details[data-block]');if(inner)inner.open=true;return t;}
+  d.addEventListener('click',function(e){for(var a=e.target;a&&a!==d;a=a.parentNode)if(a.tagName==='A'){var h=a.getAttribute('href')||'';if(h.charAt(0)==='#')reveal(h.slice(1));return;}});
+  window.addEventListener('hashchange',function(){reveal(location.hash.slice(1));});
+  if(location.hash){var t=reveal(location.hash.slice(1));if(t&&t.scrollIntoView)t.scrollIntoView();}
+  var sb=d.querySelector('.toc-search');
+  if(sb){
+    var q=sb.querySelector('input'),out=sb.querySelector('.search-results'),clr=sb.querySelector('.toc-search-clear'),idx=null,tm=null;
+    sb.hidden=false;
+    var fold=function(s){var o='';for(var j=0;j<s.length;j++){var c=s.charCodeAt(j);if(c>=0xFF01&&c<=0xFF5E)c-=0xFEE0;else if(c===0x3000)c=32;o+=String.fromCharCode(c);}return o.toLowerCase();}
+    var norm=function(s){return (s||'').replace(/\s+/g,' ').replace(/^ | $/g,'');}
+    var build=function(){idx=[];var u=d.querySelectorAll('[data-search-unit]');for(var j=0;j<u.length;j++){var x=norm(u[j].textContent);idx.push({el:u[j],t:x,f:fold(x),l:u[j].getAttribute('data-search-label')||''});}}
+    var clear=function(){while(out.firstChild)out.removeChild(out.firstChild);out.hidden=true;}
+    var ready=function(v){return /[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/.test(v)||v.length>=2;}
+    var go=function(el){openUp(el);if(el.scrollIntoView)el.scrollIntoView({block:'center'});el.classList.add('search-flash');setTimeout(function(){el.classList.remove('search-flash');},2000);}
+    var row=function(it,p,n){var li=d.createElement('li'),bt=d.createElement('button'),lb=d.createElement('span'),sn=d.createElement('span'),mk=d.createElement('mark'),a=Math.max(0,p-18),z=Math.min(it.t.length,p+n+32);
+      bt.type='button';bt.className='search-hit';lb.className='search-label';lb.textContent=it.l;sn.className='search-snip';
+      sn.appendChild(d.createTextNode((a>0?'\u2026':'')+it.t.slice(a,p)));mk.textContent=it.t.slice(p,p+n);sn.appendChild(mk);sn.appendChild(d.createTextNode(it.t.slice(p+n,z)+(z<it.t.length?'\u2026':'')));
+      bt.appendChild(lb);bt.appendChild(sn);bt.addEventListener('click',function(){go(it.el);});li.appendChild(bt);return li;}
+    var run=function(){var v=norm(q.value);clr.hidden=!v;clear();if(!ready(v))return;if(!idx)build();var f=fold(v),c=0;
+      for(var j=0;j<idx.length&&c<30;j++){var p=idx[j].f.indexOf(f);if(p<0)continue;out.appendChild(row(idx[j],p,f.length));c++;}
+      if(!c){var li=d.createElement('li');li.className='search-none';li.textContent=sb.getAttribute('data-l-none')||'';out.appendChild(li);}out.hidden=false;}
+    var reset=function(){q.value='';clr.hidden=true;clear();}
+    q.addEventListener('input',function(){clearTimeout(tm);tm=setTimeout(run,160);});
+    q.addEventListener('keydown',function(e){if(e.key==='Escape'||e.keyCode===27){reset();}});
+    clr.addEventListener('click',function(){reset();q.focus();});
+  }
+  var bd=d.body,nc=d.getElementById('sec-now');
+  var TD_TODAY='{tdToday}';
+  // "Today" in a destination timezone, in the SSR's own shape: data-now-date
+  // is assembled by tzfmt.rs clock_from_parts and a day card's data-date is
+  // the plan_days date — both strict YYYY-MM-DD. Built from formatToParts
+  // (whose parts ARE specified), never from format(), whose output shape no
+  // spec guarantees. Any failure yields '' (the callers then do nothing).
+  function tdDate(tz){try{var ps=new Intl.DateTimeFormat('en-CA',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()),Y='',Mo='',Dy='',k;
+    for(k=0;k<ps.length;k++){var pt=ps[k].type;if(pt==='year')Y=ps[k].value;else if(pt==='month')Mo=ps[k].value;else if(pt==='day')Dy=ps[k].value;}
+    return (Y&&Mo&&Dy)?Y+'-'+Mo+'-'+Dy:'';}catch(e){return '';}}
+  // Stale/today handling (offline plan Task 4). "Today" comes from the body's
+  // data-tz (falling back to the now card's data-now-tz; neither → nothing is
+  // ever guessed) — NOT from #sec-now existing: trip day 1 re-opened offline
+  // after a pre-trip save has no now card and no markers at all, and today
+  // must still be marked. A stale #sec-now (its data-now-date before today)
+  // is hidden. The day card whose data-date IS today — when it lacks the
+  // markers — receives every today marker the SSR emits (data-today,
+  // is-today, the .toc-today label — created from the page-language label
+  // when no old one moves) and is opened, so exactly one [data-today]
+  // remains (T6 stale-day). Runs at load and again when the per-minute
+  // remark crosses destination midnight.
+  function tdApply(){var tz=bd?bd.getAttribute('data-tz'):'';
+    if(!tz&&nc)tz=nc.getAttribute('data-now-tz');
+    if(!tz)return;
+    var tdy=tdDate(tz);if(!tdy)return;
+    if(nc&&!nc.hasAttribute('data-now-pinned')){var nDt=nc.getAttribute('data-now-date');if(nDt&&nDt<tdy)nc.hidden=true;}
+    var tSec=d.querySelector('section[data-date="'+tdy+'"]');
+    if(!tSec)return;
+    var tBlk=tSec.querySelector('details[data-block]');
+    if(!tBlk||tBlk.hasAttribute('data-today'))return;
+    tBlk.open=true;
+    try{
+      var mi,mo,mv=null,tl,nw;
+      mo=d.querySelectorAll('[data-today]');for(mi=0;mi<mo.length;mi++)mo[mi].removeAttribute('data-today');
+      mo=d.querySelectorAll('.is-today');for(mi=0;mi<mo.length;mi++)mo[mi].classList.remove('is-today');
+      mo=d.querySelectorAll('.toc-today');for(mi=0;mi<mo.length;mi++){if(!mv)mv=mo[mi];mo[mi].parentNode.removeChild(mo[mi]);}
+      if(!mv){mv=d.createElement('span');mv.className='toc-today';mv.textContent=TD_TODAY;}
+      tBlk.setAttribute('data-today','');
+      tl=d.querySelector("a.toc-day[href='#"+tSec.id+"']");
+      if(tl){tl.classList.add('is-today');nw=tl.querySelector('.toc-day-n');
+        if(nw)nw.insertBefore(mv,nw.firstChild);else tl.insertBefore(mv,tl.firstChild);}
+    }catch(e){}
+  }
+  tdApply();
+  if(nc&&!nc.hasAttribute('data-now-pinned')&&!nc.hidden){
+    var mkb=function(el,c,txt,first){var s=d.createElement('span');s.className='now-badge now-badge--'+c;s.textContent=txt;if(first)el.insertBefore(s,el.firstChild);else el.appendChild(s);};
+    var remark=function(){var m,j;try{var tz=nc.getAttribute('data-now-tz'),ps=new Intl.DateTimeFormat('en-CA',{timeZone:tz,hourCycle:'h23',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}).formatToParts(new Date()),Y='',Mo='',Dy='',H=0,Mi=0,k;
+      for(k=0;k<ps.length;k++){var pt=ps[k].type;if(pt==='year')Y=ps[k].value;else if(pt==='month')Mo=ps[k].value;else if(pt==='day')Dy=ps[k].value;else if(pt==='hour')H=+ps[k].value;else if(pt==='minute')Mi=+ps[k].value;}
+      m=(H%24)*60+Mi;
+      if(Y+'-'+Mo+'-'+Dy!==nc.getAttribute('data-now-date')){m=1e9;tdApply();}}catch(e){return;}
+      var old=nc.querySelectorAll('.now-badge');for(j=old.length-1;j>=0;j--)if(!old[j].hasAttribute('data-fixed'))old[j].parentNode.removeChild(old[j]);
+      var it=nc.querySelectorAll('.now-item[data-start]'),cur=-1,nx=-1;
+      for(j=0;j<it.length;j++){var s=+it[j].getAttribute('data-start'),e=+it[j].getAttribute('data-end');if(s<=m&&m<e)cur=j;if(nx<0&&s>m)nx=j;}
+      for(j=0;j<it.length;j++){var c=it[j].classList,h=it[j].querySelector('.now-head');c.toggle('is-now',j===cur);c.toggle('is-next',j!==cur&&j===nx);c.toggle('is-past',+it[j].getAttribute('data-end')<=m);
+        if(h&&j===cur)mkb(h,'now',nc.getAttribute('data-l-now'),false);else if(h&&j===nx)mkb(h,'next',nc.getAttribute('data-l-next'),false);
+        var bx=it[j].querySelector('details.now-box');if(bx){if(j===cur||j===nx){if(!bx.open){bx.open=true;bx.setAttribute('data-auto','');}}else if(bx.hasAttribute('data-auto')){bx.open=false;bx.removeAttribute('data-auto');}}}
+      var lg=nc.querySelectorAll('.now-leg[data-at]'),bl=null,ba=1e9;for(j=0;j<lg.length;j++){var at=+lg[j].getAttribute('data-at');if(at>=m&&at<ba){ba=at;bl=lg[j];}}if(bl)mkb(bl,'next',nc.getAttribute('data-l-next'),true);
+      var tw=nc.querySelector('.now-tomorrow');if(tw)tw.hidden=!(cur<0&&nx<0);};
+    nc.addEventListener('click',function(e){for(var a=e.target;a&&a!==nc;a=a.parentNode)if(a.tagName==='SUMMARY'&&a.parentNode.hasAttribute('data-auto')){a.parentNode.removeAttribute('data-auto');return;}});
+    setInterval(remark,60000);
+    d.addEventListener('visibilitychange',function(){if(!d.hidden)remark();});
+    window.addEventListener('pageshow',function(e){if(e.persisted)remark();});
+  }
+  var os=d.getElementById('offline-status'),bn=d.getElementById('offline-banner'),rt=os?os.querySelector('.offline-retry'):null;
+  function tdTime(ms){var tz=bd?bd.getAttribute('data-tz'):'';if(!ms||!tz)return '';
+    try{return new Intl.DateTimeFormat(d.documentElement.lang||undefined,{timeZone:tz,hourCycle:'h23',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(new Date(ms));}catch(e){return '';}}
+  function tdFill(el,attr,ms){var s=el&&el.getAttribute?el.getAttribute(attr):'';s=s||'';return s.indexOf('{time}')<0?s:s.split('{time}').join(tdTime(ms));}
+  function osSet(st,msg){if(!os)return;os.setAttribute('data-state',st);os.hidden=false;var m=os.querySelector('.offline-msg');if(m)m.textContent=msg||'';}
+  function osFail(){if(!os)return;osSet('failed',os.getAttribute('data-l-failed')||'');if(rt)rt.hidden=false;}
+  function osName(u){var i,as=d.querySelectorAll('a[href]');
+    for(i=0;i<as.length;i++)if(as[i].href===u)return String(as[i].textContent||'').replace(/\s+/g,' ').replace(/^ | $/g,'');
+    var im=d.querySelectorAll('img[src]');
+    for(i=0;i<im.length;i++)if(im[i].src===u)return im[i].alt||u;
+    return u;}
+  function osList(f){if(!os)return;var ul=os.querySelector('.offline-failed');if(!ul)return;
+    while(ul.firstChild)ul.removeChild(ul.firstChild);
+    for(var i=0;i<f.length;i++){var li=d.createElement('li');li.textContent=osName(f[i]);ul.appendChild(li);}
+    ul.hidden=!f.length;}
+  function osReply(m){if(!os)return;
+    if(m.status==='saved'){osSet('saved',(os.getAttribute('data-l-saved')||'').split('{maps}').join(String(m.maps||0)).split('{pdfs}').join(String(m.pdfs||0)));if(rt)rt.hidden=true;}
+    else if(m.status==='partial-new'||m.status==='partial-kept'){
+      if(m.status==='partial-kept')osSet('kept',tdFill(os,'data-l-kept',m.keptRenderedAt));
+      else osSet('partial',(os.getAttribute('data-l-partial')||'').split('{n}').join(String((m.failed||[]).length)));
+      osList(m.failed||[]);if(rt)rt.hidden=false;}
+    else osFail();}
+  var TD_SAVE_TIMEOUT_MS=60000,osSeq=0;
+  function osSend(){if(!os)return;
+    var my=++osSeq;
+    osSet('saving',os.getAttribute('data-l-saving')||'');osList([]);if(rt)rt.hidden=true;
+    var to=setTimeout(function(){if(my===osSeq)osFail();},TD_SAVE_TIMEOUT_MS);
+    try{navigator.serviceWorker.ready.then(function(reg){
+      if(!reg||!reg.active){clearTimeout(to);osFail();return;}
+      var mc=new MessageChannel();
+      mc.port1.onmessage=function(ev){if(my!==osSeq)return;clearTimeout(to);osReply(ev.data||{});};
+      try{reg.active.postMessage({type:'SAVE',url:location.href},[mc.port2]);}catch(e){clearTimeout(to);osFail();}
+    },function(){clearTimeout(to);osFail();});}catch(e){clearTimeout(to);osFail();}}
+  if(rt)rt.addEventListener('click',function(){osSend();});
+  if(bn&&bd){var sv=bd.getAttribute('data-served');
+    if(sv==='cache'||sv==='cache-relogin'){
+      if(sv==='cache-relogin')bn.textContent=bn.getAttribute('data-l-relogin')||'';
+      else{var ra=bd.getAttribute('data-rendered-at');bn.textContent=tdFill(bn,'data-l-copy',ra?+ra:0);}
+      bn.hidden=false;}}
+  if(os){
+    if(!('serviceWorker' in navigator)){osSet('unsupported',os.getAttribute('data-l-unsupported')||'');}
+    else{
+      var wantSave=!!(bd&&bd.getAttribute('data-served')==='net'&&!/[?&]at=/.test(location.search)),rgTo=null;
+      if(wantSave){
+        osSet('saving',os.getAttribute('data-l-saving')||'');
+        rgTo=setTimeout(function(){osFail();},TD_SAVE_TIMEOUT_MS);
+      }
+      try{
+        navigator.serviceWorker.register('/sw.js').then(function(){
+          if(rgTo){clearTimeout(rgTo);rgTo=null;}
+          if(wantSave){
+            try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();}catch(e2){}
+            osSend();
+          }
+        },function(){if(rgTo){clearTimeout(rgTo);rgTo=null;}osSet('unsupported',os.getAttribute('data-l-unsupported')||'');});
+      }catch(e){if(rgTo){clearTimeout(rgTo);rgTo=null;}osSet('unsupported',os.getAttribute('data-l-unsupported')||'');}
+    }
+  }
+})();
+</script>"#;
+
+/// [`BLOCK_MEMORY_SCRIPT`] with its one fill-in: the today label, in the
+/// page's language. The stale/today handling ADDS a `.toc-today` label when
+/// the saved page carried none (trip day 1 opened offline after a pre-trip
+/// save — the SSR only marks days during the trip), and that text is UI
+/// chrome: it lives in i18n.rs (`today`), filled here with the same
+/// JS-string escaping sw.rs applies to its miss-page copy, so no CJK literal
+/// ever lands in the script source and no language is guessed at runtime.
+fn block_memory_script(lang: &str) -> String {
+    crate::i18n::fill(
+        BLOCK_MEMORY_SCRIPT,
+        &[("tdToday", &crate::sw::js_str_escape(t("today", lang)))],
+    )
 }
 
 /// Render an explicit companion-options block from the temporary, unconfirmed
@@ -601,6 +1066,698 @@ mod tests {
     }
 
     #[test]
+    fn render_plan_puts_weather_overview_after_day_cards_and_summary() {
+        use crate::model::{Day, Plan};
+        let plan = Plan {
+            plan_id: "kyoto-nov-2026".into(),
+            display_name: "Kyoto".into(),
+            days: vec![Day {
+                day_number: 1,
+                date: "2026-11-14".into(),
+                day_type: "full".into(),
+                weather_code: Some(0),
+                temp_low_c: Some(12.0),
+                temp_high_c: Some(20.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let html = render_plan(&plan, "zh", None, &map::MapStatus::default(), "");
+        let summary = html.find("<section class=\"booking-summary").expect("summary");
+        let overview = html
+            .find("<details class=\"weather-overview\" id=\"sec-weather\" data-block=\"sec-weather\" open>")
+            .expect("weather overview");
+        let day_card = html.find("<section class=\"day ").expect("day card");
+        assert!(day_card < summary && summary < overview, "{html}");
+        assert!(html.contains("<td class=\"wx-desc\">\u{2600}\u{FE0F} 晴</td>"), "{html}");
+
+        // No weather on any day → no overview block at all.
+        let bare = Plan {
+            days: vec![Day { day_number: 1, date: "2026-11-14".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let html = render_plan(&bare, "zh", None, &map::MapStatus::default(), "");
+        // (The inlined stylesheet names the class, so look for the markup.)
+        assert!(!html.contains("<details class=\"weather-overview\""), "{html}");
+        assert!(!html.contains("<h2>天氣總覽</h2>"), "{html}");
+    }
+
+    #[test]
+    fn render_plan_puts_meal_overview_after_weather_in_the_reference_group() {
+        use crate::model::{Day, Meal, Plan, Session};
+        let noon = |text: &str| Session {
+            session_type: "noon".into(),
+            meals: vec![Meal { text: text.into(), source: "confirmed".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let plan = Plan {
+            plan_id: "kyoto-nov-2026".into(),
+            display_name: "Kyoto".into(),
+            days: vec![Day {
+                day_number: 1,
+                date: "2026-11-14".into(),
+                day_type: "full".into(),
+                weather_code: Some(0),
+                temp_low_c: Some(12.0),
+                temp_high_c: Some(20.0),
+                sessions: vec![noon("湯豆腐｜奧丹：南禪寺參道｜map:奧丹")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let html = render_plan(&plan, "zh", None, &map::MapStatus::default(), "");
+        let weather = html
+            .find("<details class=\"weather-overview\" id=\"sec-weather\" data-block=\"sec-weather\" open>")
+            .expect("weather overview");
+        let meals = html
+            .find("<details class=\"meal-overview\" id=\"sec-meals\" data-block=\"sec-meals\" open><summary><h2>用餐總覽</h2></summary>")
+            .expect("meal overview");
+        let day_card = html.find("<section class=\"day ").expect("day card");
+        assert!(day_card < weather && weather < meals, "{html}");
+        assert!(html.contains("<td class=\"ml-main\" data-label=\"主選\">湯豆腐｜奧丹</td>"), "{html}");
+
+        // No weather: the meal overview still follows the summary — where the
+        // weather overview would be.
+        let no_weather = Plan {
+            days: vec![Day {
+                day_number: 1,
+                date: "2026-11-14".into(),
+                day_type: "full".into(),
+                sessions: vec![noon("Lunch")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let html = render_plan(&no_weather, "en", None, &map::MapStatus::default(), "");
+        assert!(!html.contains("<details class=\"weather-overview\""), "{html}");
+        let summary = html.find("<section class=\"booking-summary").expect("summary");
+        let meals = html.find("<details class=\"meal-overview\" id=\"sec-meals\"").expect("meal overview");
+        let day_card = html.find("<section class=\"day ").expect("day card");
+        assert!(day_card < summary && summary < meals, "{html}");
+        assert!(html.contains("<h2>Meal overview</h2>"), "{html}");
+
+        // No meals on any day → no meal overview block at all.
+        let bare = Plan {
+            days: vec![Day { day_number: 1, date: "2026-11-14".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let html = render_plan(&bare, "zh", None, &map::MapStatus::default(), "");
+        // (The inlined stylesheet names the class, so look for the markup.)
+        assert!(!html.contains("<details class=\"meal-overview\""), "{html}");
+        assert!(!html.contains("<h2>用餐總覽</h2>"), "{html}");
+    }
+
+    /// A plan with every block: documents, weather, meals, two main days (day 1
+    /// has a variant, day_number 3).
+    fn full_nav_plan() -> crate::model::Plan {
+        use crate::model::{Day, Meal, Plan, PlanDocument, Session};
+        let noon = Session {
+            session_type: "noon".into(),
+            meals: vec![Meal { text: "湯豆腐".into(), source: "confirmed".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        Plan {
+            plan_id: "kyoto-nov-2026".into(),
+            display_name: "Kyoto".into(),
+            timezone: "Asia/Tokyo".into(),
+            documents: vec![PlanDocument {
+                doc_key: "flight".into(),
+                kind: "flight_eticket".into(),
+                label: "Flight".into(),
+                label_zh: "機票".into(),
+                r2_key: "kyoto-nov-2026/doc-flight.pdf".into(),
+                days: vec![1],
+                ..Default::default()
+            }],
+            days: vec![
+                Day {
+                    day_number: 1,
+                    date: "2026-11-14".into(),
+                    day_type: "full".into(),
+                    theme: "Kyoto highlights".into(),
+                    theme_zh: "京都巡禮".into(),
+                    weather_code: Some(0),
+                    temp_low_c: Some(12.0),
+                    temp_high_c: Some(20.0),
+                    sessions: vec![noon],
+                    variants: vec![Day {
+                        day_number: 3,
+                        date: "2026-11-14".into(),
+                        variant_of: Some(1),
+                        variant_label_zh: "雨天方案".into(),
+                        variant_label: "Rainy day".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Day {
+                    day_number: 2,
+                    date: "2026-11-15".into(),
+                    day_type: "departure".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn toc_tops_the_page_and_links_every_rendered_block_in_page_order() {
+        let html = render_plan(&full_nav_plan(), "zh", None, &map::MapStatus::default(), "");
+        let toc = html.find("<nav class=\"page-toc\" id=\"toc\" aria-label=\"目錄\">").expect("toc");
+        // First things in <body>: the hidden offline status/banner (render_plan
+        // stamps rendered_at 0), then the TOC — above the plan map and the
+        // booking summary.
+        assert!(
+            html.contains(
+                "<body data-plan-id=\"kyoto-nov-2026\" data-view=\"viewer\" data-rendered-at=\"0\" data-served=\"net\" data-tz=\"Asia/Tokyo\">\
+                 <div class=\"offline-status\" id=\"offline-status\" hidden"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.find("id=\"offline-status\"").unwrap() < toc,
+            "offline status must precede the TOC: {html}"
+        );
+        let summary = html.find("id=\"sec-summary\"").expect("summary");
+        let weather = html.find("<details class=\"weather-overview\" id=\"sec-weather\"").expect("weather");
+        assert!(toc < summary && summary < weather, "{html}");
+        let nav = &html[toc..html[toc..].find("</nav>").unwrap() + toc];
+        let hrefs: Vec<&str> = nav.split("href=\"#").skip(1).map(|s| s.split('"').next().unwrap()).collect();
+        assert_eq!(hrefs, ["day-1", "day-2", "sec-summary", "sec-docs", "sec-weather", "sec-meals"], "{nav}");
+        // The TOC is in page order.
+        let mut last = 0;
+        for id in &hrefs {
+            let at = html.find(&format!(" id=\"{id}\"")).expect("id");
+            assert!(at > last, "{id} out of page order: {html}");
+            last = at;
+        }
+        // Every link resolves to an id on the page.
+        for id in &hrefs {
+            assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "id {id}: {html}");
+        }
+        // Day chips: heading with the short dated weekday, then the theme; the
+        // variant (internal day 3) has no entry and its number never shows.
+        assert!(nav.contains(
+            "<li><a class=\"toc-day\" href=\"#day-1\"><span class=\"toc-day-n\">第 1 天 · 11/14（六）</span><span class=\"toc-day-theme\">京都巡禮</span></a></li>"
+        ), "{nav}");
+        assert!(nav.contains("<span class=\"toc-day-n\">第 2 天 · 11/15（日）</span></a>"), "{nav}");
+        assert!(!html.contains("第 3 天"), "{html}");
+        // Buttons are served hidden (the script un-hides them); the floating
+        // back link follows the nav.
+        assert!(nav.contains("<button type=\"button\" class=\"toc-btn\" data-blocks=\"close\" hidden>全部收合</button>"), "{nav}");
+        assert!(nav.contains("<button type=\"button\" class=\"toc-btn\" data-blocks=\"open\" hidden>全部展開</button>"), "{nav}");
+        assert!(html.contains("</nav><a class=\"toc-fab\" href=\"#toc\">↑ 目錄</a>"), "{html}");
+
+        let en = render_plan(&full_nav_plan(), "en", None, &map::MapStatus::default(), "");
+        assert!(en.contains("<h2>Contents</h2>"), "{en}");
+        assert!(en.contains(">Collapse all</button>") && en.contains(">Expand all</button>"), "{en}");
+        assert!(en.contains("<span class=\"toc-day-n\">Day 1 · Sat 11/14</span><span class=\"toc-day-theme\">Kyoto highlights</span>"), "{en}");
+        assert!(en.contains(">↑ Contents</a>"), "{en}");
+    }
+
+    /// [`full_nav_plan`] with session times, a flight and a hotel (quick info).
+    fn trip_nav_plan() -> crate::model::Plan {
+        let mut plan = full_nav_plan();
+        plan.days[0].sessions[0].time_start = "11:00".into();
+        plan.days[0].sessions[0].time_end = "13:00".into();
+        plan.days[1].sessions = vec![crate::model::Session {
+            session_type: "morning".into(),
+            time_start: "08:00".into(),
+            time_end: "10:00".into(),
+            focus_zh: "退房".into(),
+            ..Default::default()
+        }];
+        plan.flights = vec![[("direction", "return"), ("flight_number", "MM027"), ("flight_date", "2026-11-15")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+            .collect()];
+        plan
+    }
+
+    #[test]
+    fn during_the_trip_now_and_quick_info_lead_and_only_today_is_open() {
+        let plan = trip_nav_plan();
+        let at = now::parse_at("2026-11-14T12:00").unwrap();
+        let html = render_plan_at(&plan, "zh", None, &map::MapStatus::default(), "", Some(&at), 0);
+        let toc = html.find("<nav class=\"page-toc\"").expect("toc");
+        let nav = &html[toc..html[toc..].find("</nav>").unwrap() + toc];
+        let hrefs: Vec<&str> = nav.split("href=\"#").skip(1).map(|s| s.split('"').next().unwrap()).collect();
+        assert_eq!(
+            hrefs,
+            ["sec-now", "sec-quick", "day-1", "day-2", "sec-summary", "sec-docs", "sec-weather", "sec-meals"],
+            "{nav}"
+        );
+        let mut last = 0;
+        for id in &hrefs {
+            let at = html.find(&format!(" id=\"{id}\"")).expect("id");
+            assert!(at > last, "{id} out of page order: {html}");
+            last = at;
+        }
+        // Now card right after the TOC, quick info right after it.
+        assert!(html.contains("<a class=\"toc-fab\" href=\"#toc\">↑ 目錄</a><section class=\"now-card\" id=\"sec-now\""), "{html}");
+        assert!(html.contains("</details></section><section class=\"quick-info\" id=\"sec-quick\">"), "{html}");
+        assert!(html.contains("<span class=\"now-badge now-badge--now\">現在</span>"), "{html}");
+        // Today's chip and card; the other day is served collapsed.
+        assert!(nav.contains("<a class=\"toc-day is-today\" href=\"#day-1\"><span class=\"toc-day-n\"><span class=\"toc-today\">今天</span>第 1 天 · 11/14（六）</span>"), "{nav}");
+        assert!(html.contains("id=\"day-1\"><details data-block=\"day-1\" data-today open>"), "{html}");
+        assert!(html.contains("id=\"day-2\"><details data-block=\"day-2\">"), "{html}");
+        // Reference blocks stay open.
+        assert!(html.contains("<details data-block=\"sec-summary\" open>"), "{html}");
+        assert!(html.contains("data-block=\"sec-weather\" open>"), "{html}");
+
+        // Outside the trip (before / after / a gap day): no now card, all open — today's page.
+        for outside in ["2026-11-13T12:00", "2026-11-16T08:00"] {
+            let at = now::parse_at(outside).unwrap();
+            let html = render_plan_at(&plan, "zh", None, &map::MapStatus::default(), "", Some(&at), 0);
+            assert!(!html.contains("<section class=\"now-card\""), "{outside}: {html}");
+            assert!(!html.contains(" data-today open"), "{outside}");
+            assert!(html.contains("<details data-block=\"day-1\" open>") && html.contains("<details data-block=\"day-2\" open>"), "{outside}");
+            assert!(html.contains("<section class=\"quick-info\" id=\"sec-quick\">"), "{outside}: quick info is always shown");
+            assert!(!html.contains("<span class=\"toc-today\">"), "{outside}");
+        }
+    }
+
+    #[test]
+    fn search_box_is_served_hidden_and_units_carry_labels() {
+        let html = render_plan_at(
+            &trip_nav_plan(),
+            "zh",
+            None,
+            &map::MapStatus::default(),
+            "",
+            Some(&now::parse_at("2026-11-14T12:00").unwrap()),
+            0,
+        );
+        let toc = html.find("<nav class=\"page-toc\"").expect("toc");
+        let nav = &html[toc..html[toc..].find("</nav>").unwrap() + toc];
+        assert!(nav.contains(
+            "<div class=\"toc-search\" role=\"search\" data-l-none=\"找不到符合的內容\" hidden><div class=\"toc-search-row\">\
+             <input type=\"search\" class=\"toc-search-input\" placeholder=\"搜尋地點、餐廳、時間…\" aria-label=\"搜尋本行程\" autocomplete=\"off\" enterkeyhint=\"search\">\
+             <button type=\"button\" class=\"toc-btn toc-search-clear\" hidden>清除</button></div>\
+             <ol class=\"search-results\" aria-live=\"polite\" hidden></ol></div>"
+        ), "{nav}");
+        for unit in [
+            // Day card session, quick info, summary row, document, weather + meal rows.
+            "<div class=\"session session-noon\" id=\"day-1-noon\" data-search-unit data-search-label=\"11/14（六）· 中午\">",
+            "<div class=\"qi-row\" data-search-unit data-search-label=\"常用資訊 · 回程\">",
+            "<div class=\"booking-item flight\" data-search-unit data-search-label=\"預訂總表 · 航班\">",
+            "<div class=\"document-item\" data-search-unit data-search-label=\"🎫 票券與憑證\">",
+            "<tr data-search-unit data-search-label=\"天氣總覽 · 11/14（六）\">",
+            "<tr data-search-unit data-search-label=\"用餐總覽 · 11/14（六）· 中午\">",
+        ] {
+            assert!(html.contains(unit), "{unit}: {html}");
+        }
+        // The now card repeats today's content but is never searched twice.
+        let now = &html[html.find("<section class=\"now-card\"").unwrap()..html.find("<section class=\"quick-info\"").unwrap()];
+        assert!(!now.contains("data-search-unit"), "{now}");
+    }
+
+    #[test]
+    fn no_clock_page_has_no_now_card_and_all_days_open() {
+        // A destination with no usable timezone (missing / empty / rejected by
+        // Intl) degrades to a clock-less page: no now card, no 今天 marker, every
+        // day card served open — never a fallback to a hardcoded zone.
+        let mut plan = full_nav_plan();
+        plan.timezone.clear();
+        let html = render_plan(&plan, "zh", None, &map::MapStatus::default(), "");
+        assert!(!html.contains("id=\"sec-now\""), "{html}");
+        assert!(!html.contains(" data-today"), "{html}");
+        assert!(html.contains("<details data-block=\"day-1\" open>"), "{html}");
+        assert!(html.contains("<details data-block=\"day-2\" open>"), "{html}");
+    }
+
+    #[test]
+    fn toc_lists_only_blocks_that_render() {
+        use crate::model::{Day, Plan};
+        let plan = Plan {
+            plan_id: "p".into(),
+            days: vec![Day { day_number: 1, ..Default::default() }],
+            ..Default::default()
+        };
+        let html = render_plan(&plan, "zh", None, &map::MapStatus::default(), "");
+        let toc = html.find("<nav class=\"page-toc\"").expect("toc");
+        let nav = &html[toc..html[toc..].find("</nav>").unwrap() + toc];
+        let hrefs: Vec<&str> = nav.split("href=\"#").skip(1).map(|s| s.split('"').next().unwrap()).collect();
+        assert_eq!(hrefs, ["day-1", "sec-summary"], "{nav}");
+        // No date → the chip is just the day label; no theme → no theme span.
+        assert!(nav.contains("<span class=\"toc-day-n\">第 1 天</span></a>"), "{nav}");
+        assert!(!nav.contains("toc-day-theme"), "{nav}");
+    }
+
+    #[test]
+    fn every_info_block_is_an_open_details_with_a_data_block_key() {
+        let html = render_plan(&full_nav_plan(), "zh", None, &map::MapStatus::default(), "");
+        for (outer, key) in [
+            ("<section class=\"plan-documents summary-box\" id=\"sec-docs\">", "sec-docs"),
+            ("<section class=\"booking-summary summary-box\" id=\"sec-summary\">", "sec-summary"),
+            ("<section class=\"day day-full\" data-day=\"1\" data-date=\"2026-11-14\" id=\"day-1\">", "day-1"),
+            ("<section class=\"day day-departure\" data-day=\"2\" data-date=\"2026-11-15\" id=\"day-2\">", "day-2"),
+        ] {
+            assert!(
+                html.contains(&format!("{outer}<details data-block=\"{key}\" open><summary><h2>")),
+                "{key}: {html}"
+            );
+        }
+        assert!(html.contains("<details class=\"weather-overview\" id=\"sec-weather\" data-block=\"sec-weather\" open><summary><h2>"), "{html}");
+        assert!(html.contains("<details class=\"meal-overview\" id=\"sec-meals\" data-block=\"sec-meals\" open><summary><h2>"), "{html}");
+        assert_eq!(html.matches("<details data-block=").count() + 2, html.matches(" data-block=\"").count(), "{html}");
+        // No clock → no now card, no collapsed day, no today marker.
+        assert!(!html.contains("id=\"sec-now\"") && !html.contains(" data-today open"), "{html}");
+        assert_eq!(html.matches(" data-block=\"").count(), 6, "{html}");
+        // The variant stays collapsed and is not itself a data-block.
+        assert!(html.contains("<details class=\"day-variant\" id=\"variant-3\" data-variant-of=\"1\" data-variant-day=\"3\"><summary"), "{html}");
+    }
+
+    #[test]
+    fn block_memory_script_is_emitted_once_on_viewer_and_owner_pages() {
+        // 頁面仍只有一段 inline script；`/sw.js` 是 Yang 2026-11-17 核可的
+        // 同源例外（註冊它不算引入第二段頁面腳本——spec §11 Q1）。
+        let plan = full_nav_plan();
+        let status = map::MapStatus::default();
+        let viewer = render_plan(&plan, "zh", Some("tok"), &status, "");
+        let owner = render_plan(&plan, "zh", None, &status, "<div class=\"owner-chrome\"></div>");
+        for (name, html, scripts) in [("viewer", &viewer, 1), ("owner", &owner, 2)] {
+            assert_eq!(html.matches("'trip-blocks:'").count(), 1, "{name}: {html}");
+            assert_eq!(html.matches("<script>").count(), scripts, "{name}: {html}");
+            // At the very end of <body>, after every block it wires.
+            assert!(html.ends_with("</script></body></html>"), "{name}");
+            assert!(!html.contains("<script src"), "{name}");
+        }
+        // Storage access is guarded and the verify-site hook stops saving.
+        assert!(BLOCK_MEMORY_SCRIPT.contains("try{ls=window.localStorage;"));
+        assert!(BLOCK_MEMORY_SCRIPT.contains("try{ls.setItem("));
+        assert!(BLOCK_MEMORY_SCRIPT.contains("data-no-block-memory"));
+        // Back/Forward to a fragment reveals it; print opens every block; a
+        // variant is keyed by its own day number, not its sibling position.
+        assert!(BLOCK_MEMORY_SCRIPT.contains("addEventListener('hashchange'"));
+        assert!(BLOCK_MEMORY_SCRIPT.contains("addEventListener('beforeprint'"));
+        assert!(BLOCK_MEMORY_SCRIPT.contains("addEventListener('afterprint'"));
+        assert!(BLOCK_MEMORY_SCRIPT.contains("b='v'+(el.getAttribute('data-variant-day')"));
+        assert_eq!(BLOCK_MEMORY_SCRIPT.matches("localStorage").count(), 1);
+        // ES5: no arrow functions, let/const or template literals.
+        for bad in ["=>", "let ", "const ", "`"] {
+            assert!(!BLOCK_MEMORY_SCRIPT.contains(bad), "{bad}");
+        }
+        // Search + now re-marking live in the same ONE script.
+        for hook in [
+            "querySelector('.toc-search')",
+            "querySelectorAll('[data-search-unit]')",
+            "getAttribute('data-search-label')",
+            "createElement('mark')",
+            "e.key==='Escape'",
+            "getElementById('sec-now')",
+            "hasAttribute('data-now-pinned')",
+            "setInterval(remark,60000)",
+            "bx.setAttribute('data-auto','')",
+            "bx.open=false;bx.removeAttribute('data-auto')",
+            "a.parentNode.removeAttribute('data-auto')",
+            "hasAttribute('data-today')",
+        ] {
+            assert!(BLOCK_MEMORY_SCRIPT.contains(hook), "{hook}");
+        }
+        // Page text only ever reaches the DOM through textContent.
+        assert!(!BLOCK_MEMORY_SCRIPT.contains("innerHTML"));
+        assert!(!BLOCK_MEMORY_SCRIPT.contains("insertAdjacentHTML"));
+        let during = render_plan_at(&plan, "zh", None, &status, "", Some(&now::parse_at("2026-11-14T09:00").unwrap()), 0);
+        assert_eq!(during.matches("<script>").count(), 1, "{during}");
+        // The per-minute re-mark reads the card's destination timezone (the
+        // now card's data-now-tz) via Intl — no hardcoded offset anywhere.
+        assert!(!during.contains("324e5"), "{during}");
+        assert!(during.contains("data-now-tz"), "{during}");
+        assert!(during.contains("hourCycle:'h23'"), "{during}");
+        assert!(during.contains("%24"), "{during}"); // hour normalisation, minified (no space)
+        assert!(during.contains("try{") && during.contains("catch(e){return;}"), "{during}");
+        // Pages other than the plan page carry no script.
+        assert!(!page("t", "x", "zh").contains("<script"));
+    }
+
+    /// Task 4: SW support is FEATURE-DETECTED (`'serviceWorker' in navigator`),
+    /// never UA-sniffed (spec §4), and the registration target is the
+    /// same-origin `/sw.js` the worker itself serves (src/sw.rs).
+    #[test]
+    fn script_registers_sw_feature_detected() {
+        assert!(BLOCK_MEMORY_SCRIPT.contains("'serviceWorker' in navigator"), "feature detect");
+        assert!(BLOCK_MEMORY_SCRIPT.contains("register('/sw.js')"), "same-origin sw.js");
+        // A registration rejection degrades to `unsupported`, not a thrown error.
+        assert!(BLOCK_MEMORY_SCRIPT.contains("'unsupported'"), "unsupported state exists");
+    }
+
+    /// Task 4: SAVE is sent only for a network-served page without an `?at=`
+    /// pin (a pinned page must never be saved — spec §6), over a
+    /// MessageChannel once `serviceWorker.ready` resolves, with the T3
+    /// protocol's exact `{type:'SAVE', url}` shape.
+    #[test]
+    fn script_sends_save_only_when_net_and_unpinned() {
+        for hook in [
+            "getAttribute('data-served')",
+            "navigator.serviceWorker.ready",
+            "type:'SAVE'",
+            "url:location.href",
+            "MessageChannel",
+            "/[?&]at=/",
+        ] {
+            assert!(BLOCK_MEMORY_SCRIPT.contains(hook), "{hook}");
+        }
+    }
+
+    /// Task 4: `#offline-status` cycles `data-state` through exactly the six
+    /// states T6's probe judges (`saving` → `saved` | `partial` | `kept` |
+    /// `failed`; `unsupported` when the browser cannot do SW at all), and the
+    /// persist hint is attempted when the API exists (result ignored).
+    #[test]
+    fn script_sets_status_states() {
+        assert!(BLOCK_MEMORY_SCRIPT.contains("setAttribute('data-state'"), "data-state is set");
+        for state in ["'saving'", "'saved'", "'partial'", "'kept'", "'failed'", "'unsupported'"] {
+            assert!(BLOCK_MEMORY_SCRIPT.contains(state), "{state}");
+        }
+        assert!(BLOCK_MEMORY_SCRIPT.contains("storage.persist"), "persist attempted");
+        // Failed items reach the DOM only as text.
+        assert!(BLOCK_MEMORY_SCRIPT.contains("createElement('li')"), "failed list is built as li");
+    }
+
+    /// Task 4: the banner's {time} comes from the body's `data-rendered-at`
+    /// formatted in `data-tz` via `Intl.DateTimeFormat` — never a hardcoded
+    /// offset (the existing no-guess rule, applied to the offline banner).
+    #[test]
+    fn script_banner_uses_rendered_at_and_tz_no_guess() {
+        for hook in ["data-rendered-at", "data-tz", "Intl.DateTimeFormat"] {
+            assert!(BLOCK_MEMORY_SCRIPT.contains(hook), "{hook}");
+        }
+        for bad in ["324e5", "+08", "+09"] {
+            assert!(!BLOCK_MEMORY_SCRIPT.contains(bad), "hardcoded offset: {bad}");
+        }
+    }
+
+    /// Task 4 (stale now card): when the now card's `data-now-date` (in its
+    /// own `data-now-tz`) is before today, hide the card and open today's day
+    /// card by its `data-date` instead; no today card → still hide the card.
+    /// (`nc.hidden=true` — the now card's own hide; a bare `.hidden=true`
+    /// would also match the retry button's re-hide and not bite.)
+    ///
+    /// R2 (K3.1 Pro review, high): every today marker the SSR emits —
+    /// `data-today` on the day card's details, `is-today` + the `.toc-today`
+    /// label on its TOC entry — MOVES to the computed today, so exactly one
+    /// `[data-today]` remains (T6 stale-day asserts it, plan
+    /// 2026-11-17-offline-dashboard.md:399-403); yesterday's copy must not
+    /// pose as today. Behavior is executed and asserted in
+    /// tests/sw/inline_script.test.mjs.
+    #[test]
+    fn script_hides_stale_now_card_and_opens_today() {
+        for hook in [
+            "data-now-date",
+            "section[data-date=\"",
+            "nc.hidden=true",
+            "removeAttribute('data-today')",
+            "classList.remove('is-today')",
+            "querySelectorAll('.toc-today')",
+            "setAttribute('data-today','')",
+            "classList.add('is-today')",
+            "a.toc-day[href='#",
+        ] {
+            assert!(BLOCK_MEMORY_SCRIPT.contains(hook), "{hook}");
+        }
+    }
+
+    /// R3 (K3.1 Pro verify, high): the stale/today handling must not depend
+    /// on `#sec-now` — trip day 1 opened offline, saved before the trip
+    /// began, has neither a now card nor any marker, and today is still
+    /// marked. "Today" comes from the BODY's `data-tz` (the now card's
+    /// `data-now-tz` is only the fallback; neither → nothing is guessed),
+    /// built by `tdDate` from `formatToParts` (never `format()`, whose shape
+    /// is unspecified), applied by `tdApply` at load AND when the per-minute
+    /// remark crosses destination midnight (`m=1e9;tdApply();`). A missing
+    /// `.toc-today` label is CREATED from the `TD_TODAY` fill. Executed
+    /// behavior is locked in tests/sw/inline_script.test.mjs.
+    #[test]
+    fn script_today_handling_independent_of_now_card() {
+        for hook in [
+            "getAttribute('data-tz')",
+            "getAttribute('data-now-tz')",
+            "function tdDate(",
+            "function tdApply(",
+            "tdApply();",
+            "m=1e9;tdApply();",
+            "TD_TODAY='{tdToday}'",
+        ] {
+            assert!(BLOCK_MEMORY_SCRIPT.contains(hook), "{hook}");
+        }
+        // The fallback order is body-first: data-tz is read before the now
+        // card's zone appears as the fallback on the same expression.
+        let src = BLOCK_MEMORY_SCRIPT;
+        let i = src.find("var tz=bd?bd.getAttribute('data-tz'):'';").expect("body tz read");
+        let j = src[i..].find("nc.getAttribute('data-now-tz')").expect("now-tz fallback");
+        assert!(j > 0, "fallback must follow the body read");
+    }
+
+    /// R3 (K3.1 Pro verify, medium): the SAVE wait starts BEFORE
+    /// `register()` — a registration that never settles also surfaces
+    /// `failed` + the retry button instead of parking invisible, with
+    /// `saving` already shown while the registration is pending. Executed
+    /// behavior is locked in tests/sw/inline_script.test.mjs
+    /// (register_never_settles_times_out_to_failed_and_retry).
+    #[test]
+    fn script_save_timeout_starts_before_registration() {
+        for hook in [
+            "wantSave",
+            "rgTo=setTimeout(function(){osFail();},TD_SAVE_TIMEOUT_MS)",
+            "if(rgTo){clearTimeout(rgTo);rgTo=null;}",
+        ] {
+            assert!(BLOCK_MEMORY_SCRIPT.contains(hook), "{hook}");
+        }
+        // The pre-registration timeout is armed before register() is called.
+        let src = BLOCK_MEMORY_SCRIPT;
+        let arm = src.find("rgTo=setTimeout").expect("timeout arm");
+        let reg = src.find("register('/sw.js')").expect("register call");
+        assert!(arm < reg, "the timeout must start before register()");
+    }
+
+    /// R3: the script's one fill-in — the today label — comes from i18n per
+    /// page language (UI chrome lives in i18n.rs; the ADD-a-label path needs
+    /// localized text the DOM may not carry). The template itself stays
+    /// placeholder-only and CJK-free.
+    #[test]
+    fn block_memory_script_fills_today_label_per_lang() {
+        assert!(BLOCK_MEMORY_SCRIPT.contains("{tdToday}"), "placeholder present");
+        assert!(
+            !BLOCK_MEMORY_SCRIPT.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "no CJK literal in the template"
+        );
+        assert!(block_memory_script("zh").contains("TD_TODAY='今天';"));
+        assert!(block_memory_script("en").contains("TD_TODAY='Today';"));
+        // The emitted pages carry their own language's label.
+        let plan = full_nav_plan();
+        let status = map::MapStatus::default();
+        let zh = render_plan(&plan, "zh", Some("tok"), &status, "");
+        let en = render_plan(&plan, "en", Some("tok"), &status, "");
+        assert!(zh.contains("TD_TODAY='今天';"), "{zh}");
+        assert!(en.contains("TD_TODAY='Today';"), "{en}");
+        assert!(!zh.contains("{tdToday}"), "no unfilled placeholder ships");
+    }
+
+    /// R2 (K3.1 Pro review, medium): the SAVE wait is bounded. The SW's
+    /// `handleSave` has no internal timeout (each fetch is a bare await), so
+    /// a reply that never comes — SW killed mid-save, a fetch stuck in
+    /// limbo, `serviceWorker.ready` never resolving — must surface `failed`
+    /// plus the retry button instead of parking at `saving` forever; and a
+    /// late reply from an older attempt must never overwrite a newer
+    /// attempt's state (attempt id). The spec states only the read-path
+    /// 4000 ms; the SAVE timeout is this script's own constant — see
+    /// `TD_SAVE_TIMEOUT_MS` in the script. Executed behavior is locked in
+    /// tests/sw/inline_script.test.mjs.
+    #[test]
+    fn script_save_reply_times_out_and_guards_stale_replies() {
+        for hook in [
+            "TD_SAVE_TIMEOUT_MS",
+            "++osSeq",
+            "if(my!==osSeq)return;",
+            "clearTimeout(to)",
+        ] {
+            assert!(BLOCK_MEMORY_SCRIPT.contains(hook), "{hook}");
+        }
+    }
+
+    /// Extract one double-quoted attribute's value from an HTML string.
+    fn attr_of(html: &str, attr: &str) -> String {
+        let needle = format!("{attr}=\"");
+        let i = html.find(&needle).unwrap_or_else(|| panic!("{attr} missing: {html}"));
+        let rest = &html[i + needle.len()..];
+        rest[..rest.find('"').expect("unterminated attribute")].to_string()
+    }
+
+    #[test]
+    fn plan_view_header_matches_body_data_view() {
+        // The X-TD-View header and the body's data-view must come from the SAME
+        // classifier — the SW's save gate cross-checks them (spec §5) and would
+        // refuse to store (or store under the wrong role) if they diverged.
+        let plan = full_nav_plan();
+        let status = map::MapStatus::default();
+        for chrome in ["", "<div class=\"owner-chrome\"></div>"] {
+            let view = offline::view_of(chrome);
+            assert_eq!(offline::plan_page_headers(view)[1].1, view, "{chrome}");
+            let html = render_plan(&plan, "zh", None, &status, chrome);
+            let body_view = attr_of(&html, "data-view");
+            assert_eq!(body_view, view, "{chrome}: {html}");
+        }
+    }
+
+    #[test]
+    fn plan_body_carries_offline_markers() {
+        // The render timestamp (UTC epoch ms) and served marker the SW rewrites
+        // ("net" → "cache"/"cache-relogin") and Task 4's script reads. The
+        // destination timezone rides on the body too — the save-time banner needs
+        // it outside the trip window, where no now card exists (spec §7).
+        let plan = full_nav_plan(); // timezone "Asia/Tokyo"
+        let at = now::parse_at("2026-11-14T09:00").unwrap();
+        let html = render_plan_at(
+            &plan,
+            "zh",
+            None,
+            &map::MapStatus::default(),
+            "",
+            Some(&at),
+            1731800000000,
+        );
+        assert!(html.contains(" data-rendered-at=\"1731800000000\" data-served=\"net\""), "{html}");
+        assert!(html.contains(" data-tz=\"Asia/Tokyo\""), "{html}");
+        // Empty timezone → the attribute is omitted entirely; never guess one.
+        let mut bare = full_nav_plan();
+        bare.timezone.clear();
+        let html2 = render_plan_at(&bare, "zh", None, &map::MapStatus::default(), "", Some(&at), 0);
+        assert!(html2.contains(" data-rendered-at=\"0\" data-served=\"net\""), "{html2}");
+        assert!(!html2.contains("data-tz="), "{html2}");
+    }
+
+    #[test]
+    fn offline_status_served_hidden_with_templates() {
+        // Both languages serve the hidden status bar + banner (before the 目錄),
+        // with every caption pre-filled and the placeholders kept literal.
+        let plan = full_nav_plan();
+        let status = map::MapStatus::default();
+        for lang in ["zh", "en"] {
+            let html = render_plan(&plan, lang, Some("tok"), &status, "");
+            assert!(html.contains("id=\"offline-status\" hidden"), "{lang}");
+            assert!(html.contains("id=\"offline-banner\" hidden"), "{lang}");
+            let saved = attr_of(&html, "data-l-saved");
+            assert!(saved.contains("{maps}") && saved.contains("{pdfs}"), "{lang}: {saved}");
+            // The status bar is the first thing in the body, above the TOC.
+            assert!(
+                html.find("id=\"offline-status\"").unwrap() < html.find("<nav class=\"page-toc\"").unwrap(),
+                "{lang}: status bar must precede the TOC"
+            );
+        }
+        let zh = render_plan(&plan, "zh", Some("tok"), &status, "");
+        assert!(zh.contains("已存好，可離線查看"), "{zh}");
+        // The EN status/banner fragment carries no CJK (trip content is data
+        // and may stay ZH; the offline chrome must be pure English).
+        let en = render_plan(&plan, "en", Some("tok"), &status, "");
+        let start = en.find("<div class=\"offline-status\"").unwrap();
+        let end = en.find("<nav class=\"page-toc\"").unwrap();
+        let frag = &en[start..end];
+        assert!(frag.chars().all(|c| !('\u{4E00}'..='\u{9FFF}').contains(&c)), "{frag}");
+    }
+
+    #[test]
     fn render_plan_marks_its_plan_and_view_on_body() {
         use crate::model::Plan;
         let plan = Plan {
@@ -610,11 +1767,22 @@ mod tests {
         };
         let status = map::MapStatus::default();
         let viewer = render_plan(&plan, "zh", Some("tok"), &status, "");
-        assert!(viewer.contains("<body data-plan-id=\"jiufen-2026\" data-view=\"viewer\">"), "{viewer}");
+        assert!(
+            viewer.contains("<body data-plan-id=\"jiufen-2026\" data-view=\"viewer\" data-rendered-at=\"0\" data-served=\"net\">"),
+            "{viewer}"
+        );
         let owner = render_plan(&plan, "zh", None, &status, "<div class=\"owner-chrome\"></div>");
-        assert!(owner.contains("<body data-plan-id=\"jiufen-2026\" data-view=\"owner\">"), "{owner}");
+        assert!(
+            owner.contains("<body data-plan-id=\"jiufen-2026\" data-view=\"owner\" data-rendered-at=\"0\" data-served=\"net\">"),
+            "{owner}"
+        );
+        // No timezone on this plan → no data-tz (never a guessed zone).
+        assert!(!viewer.contains("data-tz="), "{viewer}");
         // The value is escaped like any attribute; other pages keep a bare <body>.
-        assert_eq!(plan_body_attrs("a\"b", ""), " data-plan-id=\"a&quot;b\" data-view=\"viewer\"");
+        assert_eq!(
+            plan_body_attrs("a\"b", "", 1731800000000, "Asia/Tokyo"),
+            " data-plan-id=\"a&quot;b\" data-view=\"viewer\" data-rendered-at=\"1731800000000\" data-served=\"net\" data-tz=\"Asia/Tokyo\""
+        );
         assert!(page("t", "x", "zh").contains("</head><body>x</body>"));
     }
 
@@ -805,7 +1973,7 @@ mod tests {
     }
 
     #[test]
-    fn variant_block_renders_open_under_main() {
+    fn variant_block_renders_collapsed_under_main() {
         use crate::model::{Day, Plan, RouteSegment, Session};
         let plan = Plan {
             plan_id: "kyoto-nov-2026".into(),
@@ -851,7 +2019,7 @@ mod tests {
         };
         let html = render_plan(&plan, "zh", None, &map::MapStatus::default(), "");
         assert_eq!(html.matches("<section class=\"day ").count(), 2, "{html}");
-        let day1_open = "<section class=\"day day-full\" data-day=\"1\">";
+        let day1_open = "<section class=\"day day-full\" data-day=\"1\" data-date=\"2026-11-14\" id=\"day-1\">";
         let day1_start = html.find(day1_open).expect("day 1 card");
         let day1_end = day1_start
             + html[day1_start..]
@@ -863,10 +2031,15 @@ mod tests {
             day1.contains("<span class=\"day-option-label\">雨天方案</span>"),
             "{day1}"
         );
-        assert!(day1.contains("<details class=\"day-variant\" data-variant-of=\"1\" open><summary class=\"day-variant-summary\">替代方案：晴天方案</summary><div class=\"day-variant-body\">"), "{day1}");
+        assert!(day1.contains("<details class=\"day-variant\" id=\"variant-3\" data-variant-of=\"1\" data-variant-day=\"3\"><summary class=\"day-variant-summary\">替代方案：晴天方案</summary><div class=\"day-variant-body\">"), "{day1}");
+        // Collapsed by default: no `open` attribute on the variant block.
+        assert!(!day1.contains("data-variant-of=\"1\" open"), "{day1}");
+        // The block sits in the day card after the main day's own content.
+        let details_at = day1.find("<details class=\"day-variant\"").unwrap();
+        assert!(day1.find("車站周邊").unwrap() < details_at, "{day1}");
         for section in html.split("<section class=\"day ").skip(1) {
             let section = section.split("</section>").next().expect("day section end");
-            if !section.starts_with("day-full\" data-day=\"1\">") {
+            if !section.starts_with("day-full\" data-day=\"1\" data-date=\"2026-11-14\" id=\"day-1\">") {
                 assert!(!section.contains("data-variant-of="), "{section}");
             }
         }

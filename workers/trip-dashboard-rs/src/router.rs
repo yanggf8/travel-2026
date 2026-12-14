@@ -3,7 +3,7 @@
 //! exception — it's a pure R2 passthrough with no auth (map images are low-stakes
 //! and the page already links to them; gating them would just add latency).
 
-use crate::{auth, d1_compare, model, render, turso};
+use crate::{auth, d1_compare, model, notes, render, sw, turso, tzfmt};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -72,6 +72,19 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
         }
         // R2 miss, no body, or invalid/garbage PNG → placeholder, not a broken-image icon.
         return serve_placeholder();
+    }
+
+    // /sw.js — the offline service worker (same-origin; the one approved
+    // exception to the single-inline-script rule, Yang 2026-11-17). No auth, no
+    // Turso read: the script is a compiled-in string with the miss-page text
+    // filled from i18n. Rollback (plan Task 7 Step 4) is serving
+    // sw::KILL_SWITCH here instead and redeploying — no feature flag.
+    if path == "/sw.js" {
+        let h = Headers::new();
+        for (k, v) in sw::sw_headers() {
+            h.set(k, v)?;
+        }
+        return Ok(Response::from_bytes(sw::script().into_bytes())?.with_headers(h));
     }
 
     let public_origin = request_origin(&url);
@@ -179,6 +192,10 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
             owner_login,
         )
         .await;
+    }
+
+    if notes::is_note_path(&path) {
+        return notes::handle(req, env, &path, &query, is_owner_session, session_login.as_deref(), lang).await;
     }
 
     // Load grant tokens (one query; small table). DESC so the current-token map
@@ -321,13 +338,48 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
         } else {
             String::new()
         };
-        return html_no_store(render::render_plan(
-            &plan,
-            lang,
-            token,
-            &map_status,
-            &owner_chrome,
-        ));
+        // Destination-local "now" for the 現在・接下來 card. A strict
+        // `?at=YYYY-MM-DDTHH:MM` (invalid → ignored) pins the wall clock first
+        // (tests / verify-site — pinning needs no timezone data); otherwise the
+        // live clock is the destination's IANA zone via `Intl`. No usable clock
+        // → the page renders without a now card and day cards all open; the
+        // console error names the destination. Never a fallback zone. `no-store`
+        // only constrains the HTTP cache — a `?at=` page is not saved offline
+        // because the service worker explicitly skips it (sw.js), not because
+        // of this header (spec §4).
+        let now_ms = worker::Date::now().as_millis() as i64;
+        let clock = render::now::decide_clock(
+            query.get("at").map(|s| s.as_str()),
+            tzfmt::now_clock_in_tz(now_ms as f64, &plan.timezone),
+        );
+        if clock.is_none() {
+            console_error!("no clock: destination timezone '{}' for {}", plan.timezone, slug);
+        }
+        // The day's travel notes (T7): owner-only, queried SEPARATELY — never
+        // part of load_plan's viewer pipeline (spec §8.1, Yang §10 Q3: a plan
+        // share link never reveals notes).
+        let day_notes = if is_owner_session {
+            Some(notes::load_day_notes(&turso_url, &turso_token, slug).await?)
+        } else {
+            None
+        };
+        // The plan page goes out through html_plan_page: no-store PLUS the
+        // X-TD-View header (render::offline::plan_page_headers) — the service
+        // worker's save gate reads it and cross-checks the body's data-view
+        // (spec §5). The same view classifier decides both, by construction.
+        return html_plan_page(
+            render::render_plan_at_with_notes(
+                &plan,
+                lang,
+                token,
+                &map_status,
+                &owner_chrome,
+                clock.as_ref(),
+                day_notes.as_ref(),
+                now_ms,
+            ),
+            render::offline::view_of(&owner_chrome),
+        );
     }
 
     html_no_store(render::auth::sign_in_page(lang))
@@ -798,9 +850,28 @@ fn serve_placeholder() -> Result<Response> {
     Ok(Response::from_bytes(PLACEHOLDER_PNG.to_vec())?.with_headers(h))
 }
 
+/// The headers every non-plan HTML page carries: `private, no-store` only —
+/// `X-TD-View` is the plan page's alone (`no_store_page_has_no_view_header`).
+fn no_store_headers() -> [(&'static str, &'static str); 1] {
+    [("Cache-Control", "private, no-store")]
+}
+
 fn html_no_store(body: String) -> Result<Response> {
     let h = Headers::new();
-    h.set("Cache-Control", "private, no-store")?;
+    for (k, v) in no_store_headers() {
+        h.set(k, v)?;
+    }
+    Ok(Response::from_html(body)?.with_headers(h))
+}
+
+/// The plan page's HTML response: `private, no-store` (the Cache API is not
+/// bound by it — the SW stores by explicit rule, spec §4) plus `X-TD-View`,
+/// carrying the same view the body's `data-view` marker has.
+fn html_plan_page(body: String, view: &str) -> Result<Response> {
+    let h = Headers::new();
+    for (k, v) in render::offline::plan_page_headers(view) {
+        h.set(k, v.as_str())?;
+    }
     Ok(Response::from_html(body)?.with_headers(h))
 }
 
@@ -826,8 +897,9 @@ fn owner_login_href_for_plan(slug: &str, lang: &str) -> String {
     format!("/auth/login?next={}", render::urlencode(&next))
 }
 
-/// Load the full plan via a 23-statement Turso pipeline. Query order matches
-/// model::assemble()'s argument order exactly.
+/// Load the full plan via a 27-statement Turso pipeline. Query order matches
+/// model::assemble()'s argument order, followed by clothing tips, plan documents
+/// and (appended last so no index shifts) the clothing tips' items.
 async fn load_plan(turso_url: &str, token: &str, slug: &str) -> Result<model::Plan> {
     if !is_safe_slug(slug) {
         return Err(Error::RustError(format!("invalid plan slug: {slug}")));
@@ -849,33 +921,32 @@ async fn load_plan(turso_url: &str, token: &str, slug: &str) -> Result<model::Pl
              WHERE p.plan_id = '{slug}' AND p.deleted_at IS NULL"
         ),
         format!(
-            "SELECT day_number, date, day_type, theme, theme_zh, weather_label, \
-             temp_low_c, temp_high_c, precipitation_pct, feels_like_low_c, feels_like_high_c, \
-             variant_of, variant_label, variant_label_zh \
+            "SELECT day_number, date, day_type, theme, theme_zh, weather_label, weather_code, \
+             weather_source_id, temp_low_c, temp_high_c, precipitation_pct, feels_like_low_c, feels_like_high_c, \
+             variant_of, variant_label, variant_label_zh, weather_sourced_at \
              FROM days WHERE plan_id = '{slug}' ORDER BY day_number"
         ),
         format!(
-            "SELECT day_number, session_type, focus_zh, transit_notes_zh \
+            "SELECT day_number, session_type, focus_zh, transit_notes_zh, \
+             time_range_start, time_range_end, record_summary_zh \
              FROM timesofday WHERE plan_id = '{slug}'"
         ),
+        activities_sql(slug),
         format!(
-            "SELECT day_number, session_type, title, poi_id, \
-             book_by, booking_status, booking_url, source \
-             FROM activities WHERE plan_id = '{slug}' ORDER BY day_number, sort_order"
-        ),
-        format!(
-            "SELECT day_number, session_type, meal, source \
+            "SELECT day_number, session_type, meal, source, record_status, record_note, sort_order \
              FROM session_meals WHERE plan_id = '{slug}' ORDER BY day_number, sort_order"
         ),
         format!(
             "SELECT direction, flight_number, airline, departure_code, departure_terminal, \
-             departure_time, arrival_code, arrival_terminal, arrival_time, flight_date \
+             departure_time, arrival_code, arrival_terminal, arrival_time, flight_date, \
+             departure_airport, arrival_airport \
              FROM flight_legs WHERE plan_id = '{slug}' ORDER BY direction, leg_order"
         ),
-        format!(
-            "SELECT name, name_zh, check_in, notes, voucher_url \
-             FROM hotels WHERE plan_id = '{slug}'"
-        ),
+        // `SELECT *` on purpose: the 常用資訊 card reads `address` / `phone`
+        // (added by `travel db migrate`, written by `set-hotel --address/--phone`),
+        // and a worker deployed before the migration must not fail the whole
+        // pipeline on a missing column — absent keys render as empty.
+        format!("SELECT * FROM hotels WHERE plan_id = '{slug}'"),
         format!(
             "SELECT direction, selected_title, selected_route, selected_duration_min, \
              selected_price_yen FROM airport_transfers WHERE plan_id = '{slug}'"
@@ -885,7 +956,7 @@ async fn load_plan(turso_url: &str, token: &str, slug: &str) -> Result<model::Pl
              FROM destination_pois WHERE slug = {dest_expr}"
         ),
         format!(
-            "SELECT day_number, from_place, to_place, mode, duration_min, notes, start_time, source \
+            "SELECT day_number, from_place, to_place, mode, duration_min, notes, start_time, source, record_status, record_note, sort_order \
              FROM day_route_segments WHERE plan_id = '{slug}' ORDER BY day_number, sort_order"
         ),
         // [10] transit cheat-sheet key lines (feature #4), keyed dest:lang at render time.
@@ -901,7 +972,8 @@ async fn load_plan(turso_url: &str, token: &str, slug: &str) -> Result<model::Pl
         ),
         // [12] selected package offer + its price at the selected date (falls back to
         // price_per_person when there is no date-specific row). Booking-summary package row.
-        // The FIT rows (UNION half) are the offers curated in plan_fit_offers (set-fit-offer).
+        // The FIT rows (UNION half) are the offers curated in plan_fit_offers (set-fit-offer);
+        // fit_booked is the set-fit-offer --booked marker (the selection half has none).
         format!(
             "SELECT o.source_id, o.product_code, o.price_per_person, o.currency, \
              o.title, '' AS hotel_name, '' AS airline, '' AS flight_outbound, \
@@ -909,7 +981,7 @@ async fn load_plan(turso_url: &str, token: &str, slug: &str) -> Result<model::Pl
              sel.selected_date, dp.price AS date_price, '1' AS is_selected, '0' AS is_fit, \
              '0' AS fit_recommended, '' AS fit_note_zh, '' AS fit_note_en, \
              '' AS fit_compare_zh, '' AS fit_compare_en, \
-             '' AS fit_room_zh, '' AS fit_room_en, '' AS source_name \
+             '' AS fit_room_zh, '' AS fit_room_en, '' AS source_name, '0' AS fit_booked \
              FROM plan_offer_selection sel \
              JOIN plan_offers o ON o.plan_id = sel.plan_id AND o.destination = sel.destination \
                AND o.id = sel.selected_offer_id \
@@ -929,7 +1001,7 @@ async fn load_plan(turso_url: &str, token: &str, slug: &str) -> Result<model::Pl
              COALESCE(c.body_en, '') AS fit_compare_en, \
              COALESCE(n.room_zh, '') AS fit_room_zh, \
              COALESCE(n.room_en, '') AS fit_room_en, \
-             COALESCE(os.name, '') AS source_name \
+             COALESCE(os.name, '') AS source_name, f.booked AS fit_booked \
              FROM plan_fit_offers f \
              JOIN offers o ON o.id = f.offer_id \
              LEFT JOIN ota_sources os ON os.source_id = o.source_id \
@@ -964,8 +1036,11 @@ async fn load_plan(turso_url: &str, token: &str, slug: &str) -> Result<model::Pl
         ),
         // [17] domestic accommodation candidates (sea-view shortlist) — ranked
         // candidates first (ranking 1 = 首選), then price order for the unranked.
+        // price_basis (2026-11-19): deploy order is FIXED — `travel db migrate`
+        // (adds the column) BEFORE a worker deploy that selects it, else the
+        // whole plan page fails on the explicit column list.
         format!(
-            "SELECT id, hotel_name, room_type, price_twd, currency, sea_view, breakfast_included, image_url, booking_url, room_size_sqm, rooms_left, free_cancel_until, has_bathtub, price_source, price_checked_at, source, ranking, notes, latitude, longitude FROM domestic_accommodations WHERE destination = {dest_expr} ORDER BY COALESCE(ranking, 999) ASC, price_twd ASC"
+            "SELECT id, hotel_name, room_type, price_twd, currency, sea_view, breakfast_included, image_url, booking_url, room_size_sqm, rooms_left, free_cancel_until, has_bathtub, price_source, price_checked_at, price_basis, source, ranking, notes, latitude, longitude FROM domestic_accommodations WHERE destination = {dest_expr} ORDER BY COALESCE(ranking, 999) ASC, price_twd ASC"
         ),
         // [18] P4 accommodation process status — drives booked vs selecting UI.
         format!(
@@ -997,28 +1072,157 @@ async fn load_plan(turso_url: &str, token: &str, slug: &str) -> Result<model::Pl
              WHERE plan_id = '{slug}' ORDER BY option_key, seq"
         ),
         // [23] clothing-advice bands — GLOBAL reference data (set-clothing-tip),
-        // evaluated per day card by render::day::clothing_tip.
-        "SELECT kind, threshold, text_zh, text_en FROM clothing_tips \
+        // evaluated per day card by render::day::clothing_tip; tip_id joins [26].
+        "SELECT tip_id, kind, threshold, text_zh, text_en FROM clothing_tips \
          ORDER BY sort_order, tip_id"
             .to_string(),
+        format!(
+            "SELECT doc_key, kind, label, label_zh, sort_order, r2_key, sha256 FROM plan_documents \
+             WHERE plan_id = '{slug}' \
+             ORDER BY CASE kind WHEN 'flight_eticket' THEN 0 WHEN 'hotel_voucher' THEN 1 \
+                                WHEN 'rail_ticket' THEN 2 WHEN 'tour_voucher' THEN 3 ELSE 4 END, \
+                      sort_order, doc_key"
+        ),
+        format!(
+            "SELECT doc_key, day_number FROM plan_document_days \
+             WHERE plan_id = '{slug}' ORDER BY doc_key, day_number"
+        ),
+        // [26] each clothing band's items to pack (GLOBAL, set-clothing-tip --item) —
+        // the weather overview's 要帶的衣物 summary. A missing table (worker deployed
+        // before `travel db migrate`) fails the whole pipeline loudly, like any query.
+        "SELECT tip_id, sort_order, item_zh, item_en FROM clothing_tip_items \
+         ORDER BY tip_id, sort_order"
+            .to_string(),
+        // [27] per-session weather (day_weather_sessions, `travel fetch-weather`).
+        format!(
+            "SELECT day_number, session, weather_code, precip_mm, precip_max_mm_h, source \
+             FROM day_weather_sessions WHERE plan_id = '{slug}' \
+             ORDER BY day_number, CASE session WHEN 'morning' THEN 0 WHEN 'noon' THEN 1 \
+                                               WHEN 'afternoon' THEN 2 ELSE 3 END"
+        ),
+        // [28] weather attribution providers (GLOBAL, `travel set-weather-provider`).
+        // `license_url` is added by the 2026-11 weather plan's migrate — deploy
+        // order: migrate first, or this explicit column list fails the page loudly.
+        "SELECT provider_id, name_zh, name_en, attribution_url, license, license_url FROM weather_providers"
+            .to_string(),
+        // [29] destination timezone (IANA) for the weather "updated" stamp.
+        format!("SELECT timezone, lat, lon FROM destination_config WHERE slug = {dest_expr}"),
     ];
     let r = turso::pipeline(turso_url, token, &sqls).await?;
-    if r.len() < 24 {
+    if r.len() < 30 {
         return Err(Error::RustError(
-            "Turso pipeline returned fewer than 24 results".into(),
+            "Turso pipeline returned fewer than 30 results".into(),
         ));
     }
     let mut plan = model::assemble(
         &r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6], &r[7], &r[8], &r[9], &r[10], &r[11],
         &r[12], &r[13], &r[14], &r[15], &r[16], &r[17], &r[18], &r[19], &r[20], &r[21], &r[22],
     );
-    plan.clothing_tips = model::clothing_tips(&r[23]);
+    plan.clothing_tips = model::clothing_tips(&r[23], &r[26]);
+    plan.documents = model::plan_documents(&r[24], &r[25]);
+    model::attach_session_weather(&mut plan.days, &r[27]);
+    model::attach_weather_providers(&mut plan.days, &r[28], &r[27]);
+    // Destination-aware "updated" stamp and now-clock timezone; missing tz /
+    // unsupported zone / bad time -> stamp omitted, no live now card.
+    let tz = r[29]
+        .first()
+        .and_then(|row| row.get("timezone"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // Trimmed once here so SSR and the browser's Intl (data-now-tz) see the same zone.
+    plan.timezone = tz.clone();
+    plan.dest_center = dest_center(&r[29]);
+    for d in plan.days.iter_mut() {
+        d.weather_updated = tzfmt::format_in_tz(&d.weather_sourced_at, &tz).unwrap_or_default();
+    }
     Ok(plan)
+}
+
+/// `destination_config.lat/lon` of the first row; None unless both are present,
+/// finite and in WGS84 range (|lat| <= 90, |lon| <= 180) — a bad center must
+/// not decide the minimap hub, so the neighbor rule applies instead.
+fn dest_center(rows: &[turso::Row]) -> Option<(f64, f64)> {
+    let row = rows.first()?;
+    let lat = model::json_f64(row.get("lat")?)?;
+    let lon = model::json_f64(row.get("lon")?)?;
+    (lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0)
+        .then_some((lat, lon))
+}
+
+/// The day-card activities query. `notes`/`lat`/`lon`/`requested_by` are the
+/// editing-lane columns (notes display, own map pin, 「誰指定」 chip).
+fn activities_sql(slug: &str) -> String {
+    format!(
+        "SELECT day_number, session_type, title, poi_id, \
+         book_by, booking_status, booking_url, source, record_status, record_note, id, \
+         notes, lat, lon, requested_by \
+         FROM activities WHERE plan_id = '{slug}' ORDER BY day_number, sort_order"
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn activities_select_carries_notes_pin_and_requester() {
+        let sql = super::activities_sql("p-1");
+        for col in ["notes", "lat", "lon", "requested_by"] {
+            assert!(sql.contains(&format!(" {col}")) || sql.contains(&format!("{col},")), "{col} missing: {sql}");
+        }
+        assert!(sql.contains("notes, lat, lon, requested_by"), "{sql}");
+        assert!(sql.contains("WHERE plan_id = 'p-1'"), "{sql}");
+    }
+
     use super::*;
+
+    #[test]
+    fn dest_center_needs_both_coordinates() {
+        let row = |lat: serde_json::Value, lon: serde_json::Value| {
+            let mut r = turso::Row::new();
+            r.insert("lat".into(), lat);
+            r.insert("lon".into(), lon);
+            vec![r]
+        };
+        let s = |v: &str| serde_json::Value::String(v.into());
+        assert_eq!(
+            dest_center(&row(s("24.8592"), s("121.8233"))),
+            Some((24.8592, 121.8233))
+        );
+        assert_eq!(dest_center(&row(serde_json::Value::Null, s("121.8"))), None);
+        assert_eq!(dest_center(&row(s("24.8"), serde_json::Value::Null)), None);
+        assert_eq!(dest_center(&[]), None);
+    }
+
+    #[test]
+    fn dest_center_rejects_non_finite_and_out_of_range() {
+        let row = |lat: &str, lon: &str| {
+            let mut r = turso::Row::new();
+            r.insert("lat".into(), serde_json::Value::String(lat.into()));
+            r.insert("lon".into(), serde_json::Value::String(lon.into()));
+            vec![r]
+        };
+        for (lat, lon) in [
+            ("NaN", "121.8"),
+            ("24.8", "inf"),
+            ("-inf", "121.8"),
+            ("90.5", "121.8"),
+            ("-91", "121.8"),
+            ("24.8", "180.5"),
+            ("24.8", "-181"),
+        ] {
+            assert_eq!(dest_center(&row(lat, lon)), None, "{lat},{lon}");
+        }
+        assert_eq!(dest_center(&row("90", "-180")), Some((90.0, -180.0)));
+    }
+
+    #[test]
+    fn no_store_page_has_no_view_header() {
+        // Only the plan page carries X-TD-View (the SW's save gate, spec §5);
+        // every other HTML page keeps the bare no-store header set.
+        assert_eq!(no_store_headers(), [("Cache-Control", "private, no-store")]);
+        assert!(!no_store_headers().iter().any(|(k, _)| *k == "X-TD-View"));
+    }
 
     #[test]
     fn batch_deactivate_decision_paths() {

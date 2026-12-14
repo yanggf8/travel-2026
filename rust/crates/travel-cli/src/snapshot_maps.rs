@@ -97,6 +97,10 @@ pub(crate) struct Point {
     /// `map_legend_stops` (the PNG bitmap font has no CJK glyphs, so the
     /// number→name mapping cannot be drawn into the image itself).
     label: String,
+    /// An activity's own pin (`activities.lat/lon`): drawn, numbered and legended, but
+    /// NEVER an end of a road line and never a "first/last sight" of the day's commute.
+    /// False = an ordinary route stop. (Not `RouteLine.routed`, which means "road-following".)
+    pin_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,6 +117,19 @@ struct Segment {
     to: String,
     mode: String,
     duration_min: Option<i64>,
+    /// `record_status = 'skipped'`: the leg was not travelled, so it is not drawn.
+    skipped: bool,
+    /// Stored waypoints (`day_route_segment_via`), used only when the road leg is a cache miss.
+    via: Vec<(f64, f64)>,
+}
+
+/// One activity's own pin (`activities.lat/lon`, spec 2026-11-20 §2).
+#[derive(Debug, Clone, PartialEq)]
+struct ActPin {
+    day: i64,
+    label: String,
+    lat: f64,
+    lon: f64,
 }
 
 /// Straight-line km a leg of `mode` could plausibly cover in `duration_min`, plus
@@ -217,6 +234,11 @@ pub(crate) struct MapSource {
     excursion: HashSet<i64>,
     segments: Vec<Segment>,
     pois: Vec<(i64, String, f64, f64)>,
+    /// Skipped activities' (day, lat, lon): their pin and the legs touching it are not drawn.
+    /// Includes skipped activities that carry their own coordinates.
+    skipped_pois: Vec<(i64, f64, f64)>,
+    /// Non-skipped activities with their own coordinates, in itinerary order.
+    act_pins: Vec<ActPin>,
     dest_pois: Vec<PoiRow>,
     hotel_names: Vec<String>,
     flights: Vec<FlightRow>,
@@ -257,6 +279,12 @@ impl MapSource {
             excursion,
             segments: query_segments(read, plan_id, dest).await?,
             pois: query_pois(read, plan_id, dest).await?,
+            skipped_pois: {
+                let mut v = query_skipped_pois(read, plan_id, dest).await?;
+                v.extend(query_skipped_activity_pins(read, plan_id, dest).await?);
+                v
+            },
+            act_pins: query_activity_pins(read, plan_id, dest).await?,
             dest_pois: query_destination_pois(read, dest).await?,
             hotel_names: query_hotel_names(read, plan_id, dest).await?,
             flights: query_flight_rows(read, plan_id, dest).await?,
@@ -277,6 +305,9 @@ pub(crate) trait MapResolver {
     async fn geocode(&mut self, place: &str) -> Result<Option<(f64, f64)>, String>;
     /// Road-following lines for consecutive stop pairs.
     async fn routes(&mut self, points: &[Point]) -> Result<Vec<RouteLine>, String>;
+    /// A stored via list for the leg between two resolved stops. Only a resolver that can
+    /// fetch road geometry uses it (cache misses); the default ignores it.
+    fn note_via(&mut self, _from: (f64, f64), _to: (f64, f64), _via: &[(f64, f64)]) {}
     /// Print snapshot-maps' stderr diagnostics (unresolved stops, implausible
     /// legs, excursion hints).
     fn diagnostics(&self) -> bool;
@@ -305,6 +336,8 @@ pub(crate) struct DbResolver<'a> {
     /// OSRM legs fetched this run, shared by the per-day and overview renders so
     /// the same pair is fetched (and persisted) at most once per snapshot run.
     osrm_live: HashMap<String, Vec<(f64, f64)>>,
+    /// Stored via waypoints per leg, keyed by the endpoints' `coord_key`s (spec §6.3).
+    via_hints: HashMap<(String, String), Vec<(f64, f64)>>,
     misses: Vec<String>,
 }
 
@@ -316,6 +349,7 @@ impl<'a> DbResolver<'a> {
             context: geocode_context(read, dest).await?,
             cache: load_geocodes(read).await?,
             osrm_live: HashMap::new(),
+            via_hints: HashMap::new(),
             misses: Vec::new(),
         })
     }
@@ -345,7 +379,16 @@ impl MapResolver for DbResolver<'_> {
             NetMode::Fetch(w) => Some(w),
             NetMode::CacheOnly => None,
         };
-        cached_routes(self.read, write, &mut self.osrm_live, points).await
+        cached_routes(self.read, write, &mut self.osrm_live, &self.via_hints, points).await
+    }
+
+    fn note_via(&mut self, from: (f64, f64), to: (f64, f64), via: &[(f64, f64)]) {
+        if !via.is_empty() {
+            self.via_hints.insert(
+                (coord_key(from.0, from.1), coord_key(to.0, to.1)),
+                via.to_vec(),
+            );
+        }
     }
 
     fn diagnostics(&self) -> bool {
@@ -518,7 +561,7 @@ fn merged_distinct<T: PartialEq>(lists: impl IntoIterator<Item = Vec<T>>) -> Vec
 /// crushing the destination's own stops and timing out the Overpass road web.
 /// In-destination outliers (Ishigaki, ~410 km from Naha) and ordinary day-trip
 /// excursions (≤ ~370 km) stay well inside.
-const MAX_HUB_DISTANCE_KM: f64 = 500.0;
+pub(crate) const MAX_HUB_DISTANCE_KM: f64 = 500.0;
 
 /// A resolved stop the hub gate kept off the area maps; `km` is its rounded
 /// great-circle distance from the hub.
@@ -550,7 +593,15 @@ impl HubGate {
 
     /// The pin for a resolved stop, or None when it lies beyond
     /// MAX_HUB_DISTANCE_KM of the hub (then recorded and set aside).
-    fn point(&mut self, label: String, (lat, lon): (f64, f64), color: [u8; 3], kind: Kind, day: Option<u32>) -> Option<Point> {
+    fn point(
+        &mut self,
+        label: String,
+        (lat, lon): (f64, f64),
+        color: [u8; 3],
+        kind: Kind,
+        day: Option<u32>,
+        pin_only: bool,
+    ) -> Option<Point> {
         let point = Point {
             lat,
             lon,
@@ -558,6 +609,7 @@ impl HubGate {
             kind,
             day,
             label,
+            pin_only,
         };
         let Some(hub) = self.hub else {
             return Some(point);
@@ -579,6 +631,11 @@ impl HubGate {
         None
     }
 
+    /// The already-gated off-area pin at this coordinate, if any.
+    fn away_pin(&self, lat: f64, lon: f64) -> Option<Point> {
+        self.away.iter().find(|p| coord_key(p.lat, p.lon) == coord_key(lat, lon)).cloned()
+    }
+
     /// Off-area stops and pins gated since the last call.
     fn take(&mut self) -> (Vec<OffAreaStop>, Vec<Point>) {
         (std::mem::take(&mut self.off_area), std::mem::take(&mut self.away))
@@ -591,6 +648,27 @@ impl HubGate {
 /// the excursion inset, the airport-day inset and the hotel/airport map. Shared
 /// by snapshot-maps (renders + uploads) and verify-site (recomputes the input
 /// hash read-only).
+/// Road lines for one day's stops. A day with no skipped record keeps the
+/// chained route through `points` (output unchanged). A day with skips draws
+/// each live leg on its own: chaining the surviving stops would invent legs
+/// (A→C past a skipped B) and bridge skipped ones.
+async fn day_routes<R: MapResolver>(
+    net: &mut R,
+    points: &[Point],
+    legs: Option<&Vec<(Point, Point)>>,
+) -> Result<Vec<RouteLine>, String> {
+    let Some(legs) = legs else {
+        // Activity pins are drawn but never joined by a road line.
+        return net.routes(&routed_points(points)).await;
+    };
+    let on_map = |p: &Point| points.iter().any(|q| coord_key(q.lat, q.lon) == coord_key(p.lat, p.lon));
+    let mut out = Vec::new();
+    for (a, b) in legs.iter().filter(|(a, b)| on_map(a) && on_map(b)) {
+        out.extend(net.routes(&[a.clone(), b.clone()]).await?);
+    }
+    Ok(out)
+}
+
 pub(crate) async fn assemble_maps<R: MapResolver>(
     src: &MapSource,
     net: &mut R,
@@ -620,6 +698,11 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
     // so a city leg between two airport legs is never drawn as if it were one.
     let mut day_airport_legs = HashMap::<i64, Vec<(Point, Point)>>::new();
 
+    // Days with route segments and a skipped record: drawn leg by leg (see `day_routes`).
+    let mut day_legs = HashMap::<i64, Vec<(Point, Point)>>::new();
+    let mut day_away_legs = HashMap::<i64, Vec<(Point, Point)>>::new();
+    // Per day: the coordinate pairs a skipped route segment joins (either direction).
+    let mut day_skipped_pairs = HashMap::<i64, HashSet<(String, String)>>::new();
     for day in days {
         let color = DAY_COLORS[(*day as usize - 1) % DAY_COLORS.len()];
         let mut points = Vec::new();
@@ -628,34 +711,114 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
         let mut airport_leg_stops = HashSet::new();
         let mut other_leg_stops = HashSet::new();
         let mut airport_legs: Vec<(Point, Point)> = Vec::new();
-        for seg in src.segments.iter().filter(|s| s.day == *day) {
+        // A skipped activity's pin goes (unless another, unskipped activity of
+        // the day sits on the same spot); so do the legs that touch it.
+        let skipped_here: HashSet<String> = src
+            .skipped_pois
+            .iter()
+            .filter(|s| s.0 == *day)
+            .filter(|s| !src.pois.iter().any(|p| p.0 == *day && coord_key(p.2, p.3) == coord_key(s.1, s.2)))
+            .filter(|s| !src.act_pins.iter().any(|a| a.day == *day && coord_key(a.lat, a.lon) == coord_key(s.1, s.2)))
+            .map(|s| coord_key(s.1, s.2))
+            .collect();
+        let day_segs = src.segments.iter().filter(|s| s.day == *day).count();
+        let leg_mode = day_segs > 0
+            && (!skipped_here.is_empty() || src.segments.iter().any(|s| s.day == *day && s.skipped));
+        let mut skipped_pairs = HashSet::<(String, String)>::new();
+        for seg in src.segments.iter().filter(|s| s.day == *day && s.skipped) {
+            let mut keys = Vec::new();
+            for label in [&seg.from, &seg.to] {
+                if label.trim().is_empty() {
+                    continue;
+                }
+                if let Some((lat, lon, _)) =
+                    resolve_segment_label(net, label, &src.dest_pois, &src.hotel_names).await?
+                {
+                    keys.push(coord_key(lat, lon));
+                }
+            }
+            if let [a, b] = &keys[..] {
+                skipped_pairs.insert((a.clone(), b.clone()));
+                skipped_pairs.insert((b.clone(), a.clone()));
+            }
+        }
+        day_skipped_pairs.insert(*day, skipped_pairs);
+        let mut legs: Vec<(Point, Point)> = Vec::new();
+        let mut away_legs: Vec<(Point, Point)> = Vec::new();
+        for seg in src.segments.iter().filter(|s| s.day == *day && !s.skipped) {
             let mut ends: [Option<Point>; 2] = [None, None];
+            let mut away_ends: [Option<Point>; 2] = [None, None];
+            let mut resolved_ends: [Option<(f64, f64)>; 2] = [None, None];
             for (end, label) in [&seg.from, &seg.to].into_iter().enumerate() {
                 if label.trim().is_empty() {
                     continue;
                 }
                 let resolved =
                     resolve_segment_label(net, label, &src.dest_pois, &src.hotel_names).await?;
+                if let Some((lat, lon, _)) = resolved {
+                    resolved_ends[end] = Some((lat, lon));
+                }
                 if resolved.is_none() && unresolved.insert(label.clone()) && net.diagnostics() {
+                    // With exactly one hotel the bare word resolved to it; a miss
+                    // there is that hotel's geocode failing — the generic warning.
+                    if is_generic_hotel_token(label) && src.hotel_names.len() != 1 {
+                        eprintln!(
+                            "   ⚠ day {day}: \"{label}\" is a bare stay word and the plan has {} hotels, \
+                             not exactly one — it is left off the map; name the hotel in the segment \
+                             (set-route-segment)",
+                            src.hotel_names.len()
+                        );
+                        continue;
+                    }
                     eprintln!(
                         "   ⚠ day {day}: \"{label}\" could not be geocoded — it is left off the map; \
                          rename the stop or pin it with set-place-geocode"
                     );
                 }
                 if let Some((lat, lon, kind)) = resolved
+                    && !skipped_here.contains(&coord_key(lat, lon))
                     && let Some(point) = gate.point(
                         display_label(label, &src.hotel_names),
                         (lat, lon),
                         color,
                         kind,
                         Some(*day as u32),
+                        false,
                     )
                 {
                     if seen.insert(coord_key(lat, lon)) {
                         points.push(point.clone());
                     }
                     ends[end] = Some(point);
+                } else if leg_mode
+                    && let Some((lat, lon, _)) = resolved
+                    && !skipped_here.contains(&coord_key(lat, lon))
+                {
+                    away_ends[end] = gate.away_pin(lat, lon);
                 }
+            }
+            // The stored via is only ever used when this leg's road geometry is a cache miss.
+            if let [Some(a), Some(b)] = resolved_ends
+                && !seg.via.is_empty()
+            {
+                net.note_via(a, b, &seg.via);
+            }
+            if leg_mode
+                && let [Some(a), Some(b)] = &away_ends
+                && coord_key(a.lat, a.lon) != coord_key(b.lat, b.lon)
+                && !away_legs.iter().any(|(x, y)| same_place(x, a) && same_place(y, b))
+            {
+                away_legs.push((a.clone(), b.clone()));
+            }
+            if leg_mode
+                && let [Some(a), Some(b)] = &ends
+                && coord_key(a.lat, a.lon) != coord_key(b.lat, b.lon)
+                && !legs.iter().any(|(x, y)| {
+                    coord_key(x.lat, x.lon) == coord_key(a.lat, a.lon)
+                        && coord_key(y.lat, y.lon) == coord_key(b.lat, b.lon)
+                })
+            {
+                legs.push((a.clone(), b.clone()));
             }
             let is_airport_leg = ends.iter().flatten().any(|e| e.kind == Kind::Airport);
             let leg_stops = if is_airport_leg { &mut airport_leg_stops } else { &mut other_leg_stops };
@@ -691,13 +854,38 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
                 }
             }
         }
+        if leg_mode {
+            day_legs.insert(*day, legs);
+            day_away_legs.insert(*day, away_legs);
+        }
+        // POI fallback is for a day that has no route at all; a day whose legs
+        // were all skipped keeps its pins but must not re-link them.
         if points.is_empty() {
             for p in src.pois.iter().filter(|p| p.0 == *day) {
-                if let Some(point) = gate.point(p.1.clone(), (p.2, p.3), color, Kind::Sightseeing, Some(*day as u32))
+                if let Some(point) = gate.point(p.1.clone(), (p.2, p.3), color, Kind::Sightseeing, Some(*day as u32), false)
                     && seen.insert(coord_key(p.2, p.3))
                 {
                     points.push(point);
                 }
+            }
+        }
+        // Activity pins (`activities.lat/lon`): after the route stops (and the POI
+        // fallback), in itinerary order. Drawn, numbered and legended, never joined by a
+        // road line. A pin within ACTIVITY_PIN_DEDUPE_M of anything already on the day's
+        // map reuses that point instead of adding a second marker.
+        for ap in src.act_pins.iter().filter(|a| a.day == *day) {
+            if activity_pin_is_duplicate(&points, ap.lat, ap.lon) {
+                continue;
+            }
+            if let Some(point) = gate.point(
+                ap.label.clone(),
+                (ap.lat, ap.lon),
+                color,
+                Kind::Sightseeing,
+                Some(*day as u32),
+                true,
+            ) {
+                points.push(point);
             }
         }
         day_points.insert(*day, points);
@@ -782,7 +970,7 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
                 off_area_of(day),
             ));
         } else {
-            let routes = net.routes(&local_pts).await?;
+            let routes = day_routes(net, &local_pts, day_legs.get(day)).await?;
             maps.push(PlannedMap::render_titled(
                 &key,
                 day_title(&key, day),
@@ -797,7 +985,12 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
         // compact map draws the commute chain — the hotel round trip, with the
         // airport terminal as gateway on arrival/departure days (a pure
         // hotel↔airport transfer day renders as its single hop).
-        let (log_points, legs) = day_logistics_legs(&all_pts);
+        let (log_points, mut legs) = day_logistics_legs(&all_pts);
+        // Every derived commute leg is kept except one a skipped segment covers
+        // (a skipped activity's pin is already gone from `all_pts`).
+        if let Some(skipped) = day_skipped_pairs.get(day) {
+            legs.retain(|(a, b)| !skipped.contains(&(coord_key(a.lat, a.lon), coord_key(b.lat, b.lon))));
+        }
         if !legs.is_empty() {
             let mut routes = Vec::new();
             for (a, b) in &legs {
@@ -866,7 +1059,17 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
         if points.is_empty() {
             maps.push(PlannedMap::skip(&key, "no off-area stops", None, misses_of(day), Vec::new()));
         } else {
-            let routes = net.routes(&points).await?;
+            let routes = match day_away_legs.get(day) {
+                // A skip day draws only live legs between off-area pins.
+                Some(legs) => {
+                    let mut out = Vec::new();
+                    for (a, b) in legs {
+                        out.extend(net.routes(&[a.clone(), b.clone()]).await?);
+                    }
+                    out
+                }
+                None => net.routes(&routed_points(&points)).await?,
+            };
             maps.push(PlannedMap::render_titled(
                 &key,
                 day_title(&key, day),
@@ -952,7 +1155,7 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
         for day in days.iter().filter(|d| on_overview(d)) {
             let points = overview_day_points(day);
             if points.len() > 1 {
-                routes.extend(net.routes(&points).await?);
+                routes.extend(day_routes(net, &points, day_legs.get(day)).await?);
             }
         }
         maps.push(PlannedMap::render(
@@ -986,7 +1189,7 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
                 .cloned()
                 .collect::<Vec<_>>();
             if points.len() > 1 {
-                routes.extend(net.routes(&points).await?);
+                routes.extend(day_routes(net, &points, day_legs.get(day)).await?);
             }
         }
         maps.push(PlannedMap::render(
@@ -1391,6 +1594,9 @@ fn map_input_sha256(
         hasher.update(&p.color);
         // The DAY legend names the day; colors cycle after 7 days.
         hasher.update(p.day.unwrap_or(0).to_le_bytes());
+        // An activity pin is not a road-line end: the same coordinates as a route stop
+        // draw different lines, so the flag is part of the input.
+        hasher.update([u8::from(p.pin_only)]);
     }
     // A multi-day map numbers its pins per day, so the drawn numbers are part of
     // its image. Every other map draws 1..N in the point order hashed above —
@@ -1804,13 +2010,44 @@ fn mercator(lat: f64, lon: f64) -> (f64, f64) {
 fn coord_key(lat: f64, lon: f64) -> String {
     format!("{lat:.5},{lon:.5}")
 }
+/// An activity pin within this many metres of a point already on the day's map (a route
+/// stop or an earlier activity pin) is not drawn again — it reuses the first one's label.
+/// Roughly "same building / same car park". Deliberately its own constant: NOT
+/// `leg_match_radius_m`, which scales with the leg length to match cached road legs.
+const ACTIVITY_PIN_DEDUPE_M: f64 = 120.0;
+
+/// True when a candidate activity pin duplicates something already on the day's map.
+fn activity_pin_is_duplicate(existing: &[Point], lat: f64, lon: f64) -> bool {
+    existing.iter().any(|p| {
+        coord_key(p.lat, p.lon) == coord_key(lat, lon)
+            || haversine_m((p.lat, p.lon), (lat, lon)) <= ACTIVITY_PIN_DEDUPE_M
+    })
+}
+
+/// Legend label of an activity pin: the title's first non-empty line with any inline URL
+/// cut off ("川岩 https://…" → "川岩").
+fn activity_pin_label(title: &str) -> String {
+    let line = title
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(title.trim());
+    let cut = line.find("http").map_or(line, |i| &line[..i]).trim();
+    if cut.is_empty() { line.to_string() } else { cut.to_string() }
+}
+
+/// The points a road line may be drawn through: activity pins are excluded.
+fn routed_points(points: &[Point]) -> Vec<Point> {
+    points.iter().filter(|p| !p.pin_only).cloned().collect()
+}
+
 fn same_place(a: &Point, b: &Point) -> bool {
     coord_key(a.lat, a.lon) == coord_key(b.lat, b.lon)
 }
 
 /// Bumped whenever the renderer draws the SAME inputs differently, so the
 /// no-background reuse path cannot keep a PNG drawn by an older renderer.
-const RENDER_REV: &str = "pins-declutter+day-legend/2-no-plan-chain";
+const RENDER_REV: &str = "pins-declutter+day-legend/3-activity-pins";
 /// Horizontal step per overview DAY legend entry: dot + "DAY NN" + gap.
 const PLAN_LEGEND_STEP: i32 = 62;
 /// Vertical step between wrapped overview legend rows.
@@ -1934,6 +2171,11 @@ fn day_logistics_legend_entries(points: &[Point]) -> Vec<(&'static str, [u8; 3])
 /// hotel↔airport transfer day renders as its single hop. Returns the dedup'd
 /// points and legs; a day with no commute (e.g. a bare hotel pin) is empty.
 fn day_logistics_legs(all_pts: &[Point]) -> (Vec<Point>, Vec<(Point, Point)>) {
+    // H1: an activity pin is also `Kind::Sightseeing`, but it has no road behind it — it must
+    // never become the day's "first"/"last" sight (that would chain the hotel round trip
+    // to a pin) nor shift the sight order the airport gateway logic compares.
+    let routed = routed_points(all_pts);
+    let all_pts = &routed[..];
     let hotel = all_pts.iter().find(|p| p.kind == Kind::Hotel);
     let airport = all_pts.iter().find(|p| p.kind == Kind::Airport);
     let first = all_pts.iter().find(|p| p.kind == Kind::Sightseeing);
@@ -2205,7 +2447,7 @@ async fn query_days(c: &Connection, p: &str) -> Result<Vec<i64>, String> {
 }
 
 /// Great-circle distance in metres (haversine, mean-earth radius).
-fn haversine_m(a: (f64, f64), b: (f64, f64)) -> f64 {
+pub(crate) fn haversine_m(a: (f64, f64), b: (f64, f64)) -> f64 {
     let (lat1, lon1) = (a.0.to_radians(), a.1.to_radians());
     let (lat2, lon2) = (b.0.to_radians(), b.1.to_radians());
     let dlat = lat2 - lat1;
@@ -2246,14 +2488,23 @@ pub(crate) struct LegRow {
 /// feature choice moves a stop by hundreds of metres), so an exact 5-dp key match
 /// misses and every leg falls back to a straight dashed connector — the "empty map"
 /// regression. A cached leg therefore also matches when BOTH endpoints sit within
-/// MATCH_RADIUS_M of the stop pair; the closest such leg wins. Exact key first.
+/// the match radius of the stop pair; the closest such leg wins. Exact key first.
 const MATCH_RADIUS_M: f64 = 500.0;
+/// The match radius also shrinks with the pair: at most this fraction of the
+/// stops' own straight-line distance. A fixed 500 m let a 416 m walk (第一旭 →
+/// 京都車站) reuse a leg that started 499 m away at a stray "hotel" geocode, so
+/// the drawn road began at a place the day never visits; 500 m of drift is
+/// tolerable on a 16 km drive, not on a leg shorter than the drift itself.
+const MATCH_RADIUS_FRAC: f64 = 0.1;
+
+fn leg_match_radius_m(from: (f64, f64), to: (f64, f64)) -> f64 {
+    MATCH_RADIUS_M.min(MATCH_RADIUS_FRAC * haversine_m(from, to))
+}
 
 pub(crate) fn match_leg<'a>(legs: &'a [LegRow], from: (f64, f64), to: (f64, f64)) -> Option<&'a LegRow> {
+    let radius = leg_match_radius_m(from, to);
     legs.iter()
-        .filter(|l| {
-            haversine_m(l.from, from) <= MATCH_RADIUS_M && haversine_m(l.to, to) <= MATCH_RADIUS_M
-        })
+        .filter(|l| haversine_m(l.from, from) <= radius && haversine_m(l.to, to) <= radius)
         .min_by(|a, b| {
             let da = haversine_m(a.from, from) + haversine_m(a.to, to);
             let db = haversine_m(b.from, from) + haversine_m(b.to, to);
@@ -2529,12 +2780,30 @@ pub(crate) async fn fetch_osrm_leg(
 /// `live`) so a fresh trip follows roads on its FIRST render. With `w = None`
 /// (cache-only) a miss is not fetched and draws the same straight connector a
 /// failed fetch draws.
+/// The waypoints a CACHE-MISS fetch of the leg `f → t` passes to OSRM: the stored via for
+/// that endpoint pair, else none. A cache hit never calls this (v1: no via invalidation —
+/// after changing a via, `road-leg refetch --segment` replaces the cached geometry).
+fn via_for_miss(
+    hints: &HashMap<(String, String), Vec<(f64, f64)>>,
+    f: (f64, f64),
+    t: (f64, f64),
+) -> Vec<(f64, f64)> {
+    hints
+        .get(&(coord_key(f.0, f.1), coord_key(t.0, t.1)))
+        .cloned()
+        .unwrap_or_default()
+}
+
 async fn cached_routes(
     c: &Connection,
     w: Option<&Connection>,
     live: &mut HashMap<String, Vec<(f64, f64)>>,
+    hints: &HashMap<(String, String), Vec<(f64, f64)>>,
     points: &[Point],
 ) -> Result<Vec<RouteLine>, String> {
+    // Defensive: activity pins are never road-line ends (callers already filter them).
+    let routed = routed_points(points);
+    let points = &routed[..];
     let mut leg_rows = c
         .query(
             "SELECT leg_key, from_lat, from_lon, to_lat, to_lon FROM route_road_legs WHERE status='ok'",
@@ -2572,7 +2841,7 @@ async fn cached_routes(
             pair[0].lat, pair[0].lon, pair[1].lat, pair[1].lon
         );
         // Exact 5-dp key hit, else the nearest cached leg whose endpoints both sit
-        // within MATCH_RADIUS_M (geocode drift tolerance).
+        // within leg_match_radius_m (geocode drift tolerance).
         let leg = legs
             .iter()
             .find(|l| l.key == exact)
@@ -2607,7 +2876,7 @@ async fn cached_routes(
             if let Some(pts) = live.get(&live_key) {
                 road = pts.clone();
             } else if let Some(w) = w {
-                match fetch_osrm_leg(w, f, t, vec![]).await {
+                match fetch_osrm_leg(w, f, t, via_for_miss(hints, f, t)).await {
                     Ok(pts) => {
                         live.insert(live_key, pts.clone());
                         road = pts;
@@ -2636,10 +2905,14 @@ async fn cached_routes(
 }
 
 async fn query_segments(c: &Connection, p: &str, d: &str) -> Result<Vec<Segment>, String> {
-    let mut r=c.query("SELECT day_number, from_place, to_place, mode, duration_min FROM day_route_segments WHERE plan_id=?1 AND destination=?2 ORDER BY day_number, sort_order",params![p.to_string(),d.to_string()]).await.map_err(err("route segments query"))?;
+    let mut r=c.query("SELECT day_number, from_place, to_place, mode, duration_min, COALESCE(record_status='skipped',0), sort_order FROM day_route_segments WHERE plan_id=?1 AND destination=?2 ORDER BY day_number, sort_order",params![p.to_string(),d.to_string()]).await.map_err(err("route segments query"))?;
+    let vias = travel_db::repo::route_segments::list_all_via(c, p, d).await?;
     let mut v = Vec::new();
     while let Some(x) = r.next().await.map_err(err("route segments read"))? {
+        let day: i64 = x.get(0).map_err(err("route day"))?;
+        let sort_order: i64 = x.get(6).map_err(err("route sort_order"))?;
         v.push(Segment {
+            via: vias.get(&(day, sort_order)).cloned().unwrap_or_default(),
             day: x.get(0).map_err(err("route day"))?,
             from: x
                 .get::<Option<String>>(1)
@@ -2657,6 +2930,7 @@ async fn query_segments(c: &Connection, p: &str, d: &str) -> Result<Vec<Segment>
                 .flatten()
                 .unwrap_or_default(),
             duration_min: x.get::<Option<i64>>(4).ok().flatten(),
+            skipped: x.get::<i64>(5).unwrap_or(0) != 0,
         });
     }
     Ok(v)
@@ -2666,7 +2940,7 @@ async fn query_pois(
     p: &str,
     d: &str,
 ) -> Result<Vec<(i64, String, f64, f64)>, String> {
-    let mut r=c.query("SELECT a.day_number, p.title, p.lat, p.lon FROM activities a JOIN destination_pois p ON (p.poi_id=a.poi_id OR (a.poi_id IS NULL AND p.title=a.title)) AND p.slug=?2 WHERE a.plan_id=?1 AND p.lat IS NOT NULL AND p.lon IS NOT NULL ORDER BY a.day_number, a.sort_order",params![p.to_string(),d.to_string()]).await.map_err(err("itinerary POI query"))?;
+    let mut r=c.query("SELECT a.day_number, p.title, p.lat, p.lon FROM activities a JOIN destination_pois p ON (p.poi_id=a.poi_id OR (a.poi_id IS NULL AND p.title=a.title)) AND p.slug=?2 WHERE a.plan_id=?1 AND (a.record_status IS NULL OR a.record_status <> 'skipped') AND p.lat IS NOT NULL AND p.lon IS NOT NULL ORDER BY a.day_number, a.sort_order",params![p.to_string(),d.to_string()]).await.map_err(err("itinerary POI query"))?;
     let mut v = Vec::new();
     while let Some(x) = r.next().await.map_err(err("itinerary POI read"))? {
         let (Ok(day), Ok(title), Ok(lat), Ok(lon)) = (x.get(0), x.get(1), x.get(2), x.get(3))
@@ -2674,6 +2948,57 @@ async fn query_pois(
             continue;
         };
         v.push((day, title, lat, lon));
+    }
+    Ok(v)
+}
+/// Skipped activities resolved through the same POI join as `query_pois`.
+async fn query_skipped_pois(c: &Connection, p: &str, d: &str) -> Result<Vec<(i64, f64, f64)>, String> {
+    let mut r=c.query("SELECT a.day_number, p.lat, p.lon FROM activities a JOIN destination_pois p ON (p.poi_id=a.poi_id OR (a.poi_id IS NULL AND p.title=a.title)) AND p.slug=?2 WHERE a.plan_id=?1 AND a.record_status = 'skipped' AND p.lat IS NOT NULL AND p.lon IS NOT NULL",params![p.to_string(),d.to_string()]).await.map_err(err("skipped POI query"))?;
+    let mut v = Vec::new();
+    while let Some(x) = r.next().await.map_err(err("skipped POI read"))? {
+        if let (Ok(day), Ok(lat), Ok(lon)) = (x.get(0), x.get(1), x.get(2)) {
+            v.push((day, lat, lon));
+        }
+    }
+    Ok(v)
+}
+/// Activities with their own coordinates, not skipped, in itinerary order.
+async fn query_activity_pins(c: &Connection, p: &str, d: &str) -> Result<Vec<ActPin>, String> {
+    let mut r = c
+        .query(
+            "SELECT day_number, title, lat, lon FROM activities \
+             WHERE plan_id=?1 AND destination=?2 AND lat IS NOT NULL AND lon IS NOT NULL \
+               AND (record_status IS NULL OR record_status <> 'skipped') \
+             ORDER BY day_number, CASE session_type WHEN 'morning' THEN 0 WHEN 'noon' THEN 1 \
+               WHEN 'afternoon' THEN 2 ELSE 3 END, sort_order",
+            params![p.to_string(), d.to_string()],
+        )
+        .await
+        .map_err(err("activity pins query"))?;
+    let mut v = Vec::new();
+    while let Some(x) = r.next().await.map_err(err("activity pins read"))? {
+        if let (Ok(day), Ok(title), Ok(lat), Ok(lon)) = (x.get(0), x.get::<String>(1), x.get(2), x.get(3)) {
+            v.push(ActPin { day, label: activity_pin_label(&title), lat, lon });
+        }
+    }
+    Ok(v)
+}
+/// Skipped activities that carry their own coordinates (their pin is not drawn).
+async fn query_skipped_activity_pins(c: &Connection, p: &str, d: &str) -> Result<Vec<(i64, f64, f64)>, String> {
+    let mut r = c
+        .query(
+            "SELECT day_number, lat, lon FROM activities \
+             WHERE plan_id=?1 AND destination=?2 AND lat IS NOT NULL AND lon IS NOT NULL \
+               AND record_status = 'skipped'",
+            params![p.to_string(), d.to_string()],
+        )
+        .await
+        .map_err(err("skipped activity pins query"))?;
+    let mut v = Vec::new();
+    while let Some(x) = r.next().await.map_err(err("skipped activity pins read"))? {
+        if let (Ok(day), Ok(lat), Ok(lon)) = (x.get(0), x.get(1), x.get(2)) {
+            v.push((day, lat, lon));
+        }
     }
     Ok(v)
 }
@@ -2822,6 +3147,10 @@ async fn resolve_segment_label<R: MapResolver>(
     }
     let place = match match_hotel(label, hotel_names) {
         Some(name) => name,
+        // A bare stay word ("hotel") with no unique plan hotel names no place:
+        // geocoding it returns an arbitrary first hit ("hotel, Kyoto" → a spot
+        // north of 七条通). Leave it unresolved so the caller warns instead.
+        None if is_generic_hotel_token(label) => return Ok(None),
         None => label.to_string(),
     };
     Ok(net
@@ -2916,7 +3245,8 @@ fn is_generic_hotel_token(label: &str) -> bool {
     t.eq_ignore_ascii_case("hotel")
         || t.eq_ignore_ascii_case("hostel")
         || t.eq_ignore_ascii_case("ryokan")
-        || matches!(t, "飯店" | "旅館" | "民宿" | "ホテル")
+        || t.eq_ignore_ascii_case("inn")
+        || matches!(t, "飯店" | "酒店" | "賓館" | "旅館" | "民宿" | "ホテル")
 }
 
 /// Legend label for a segment endpoint: the hotel's full name when the label
@@ -3191,6 +3521,7 @@ async fn query_flight_rows(c: &Connection, p: &str, d: &str) -> Result<Vec<Fligh
 /// Every non-NULL `day_route_segments` endpoint, in the query's own row order.
 async fn query_route_endpoints(c: &Connection, p: &str, d: &str) -> Result<Vec<String>, String> {
     let mut r=c.query("SELECT from_place,to_place FROM day_route_segments WHERE plan_id=?1 AND destination=?2 \
+         AND (record_status IS NULL OR record_status <> 'skipped') \
          AND day_number NOT IN (SELECT day_number FROM days WHERE plan_id=?1 AND destination=?2 AND variant_of IS NOT NULL)",params![p.to_string(),d.to_string()]).await.map_err(err("logistics route query"))?;
     let mut out = Vec::new();
     while let Some(x) = r.next().await.map_err(err("logistics route read"))? {
@@ -3262,7 +3593,7 @@ async fn assemble_logistics<R: MapResolver>(
             .find(|poi| norm(&poi.title).contains(&norm(&hotel)))
         {
             Some(poi) => {
-                if let Some(point) = gate.point(hotel, (poi.lat, poi.lon), HOTEL_INK, Kind::Hotel, None)
+                if let Some(point) = gate.point(hotel, (poi.lat, poi.lon), HOTEL_INK, Kind::Hotel, None, false)
                     && seen.insert((coord_key(poi.lat, poi.lon), Kind::Hotel as u8))
                 {
                     out.push(point);
@@ -3289,7 +3620,7 @@ async fn assemble_logistics<R: MapResolver>(
             } else {
                 AIRPORT_INK
             };
-            if let Some(point) = gate.point(display_label(&label, hotel_names), (lat, lon), color, kind, None)
+            if let Some(point) = gate.point(display_label(&label, hotel_names), (lat, lon), color, kind, None, false)
                 && seen.insert((coord_key(lat, lon), kind as u8))
             {
                 out.push(point);
@@ -3438,6 +3769,7 @@ pub(crate) mod test_render {
             kind: Kind::Sightseeing,
             day: Some(1),
             label: String::new(),
+        pin_only: false,
         };
         let points = vec![stop(35.0, 135.0), stop(35.01, 135.012), stop(35.004, 135.02)];
         let routes = vec![RouteLine {
@@ -3471,6 +3803,7 @@ pub(crate) mod test_render {
             kind,
             day: Some(day),
             label: String::new(),
+        pin_only: false,
         };
         let points = vec![
             stop(35.0, 135.0, Kind::Sightseeing, 1),
@@ -3541,9 +3874,14 @@ mod tests {
     struct FakeNet {
         coords: HashMap<&'static str, (f64, f64)>,
         misses: Vec<String>,
+        /// `note_via` calls received: (from, to, via).
+        vias: Vec<((f64, f64), (f64, f64), Vec<(f64, f64)>)>,
     }
 
     impl MapResolver for FakeNet {
+        fn note_via(&mut self, from: (f64, f64), to: (f64, f64), via: &[(f64, f64)]) {
+            self.vias.push((from, to, via.to_vec()));
+        }
         async fn geocode(&mut self, place: &str) -> Result<Option<(f64, f64)>, String> {
             match self.coords.get(place) {
                 Some(c) => Ok(Some(*c)),
@@ -3601,6 +3939,7 @@ mod tests {
                 ("Kyoto Station", KYOTO_STN),
             ]),
             misses: Vec::new(),
+            vias: Vec::new(),
         }
     }
 
@@ -3611,6 +3950,8 @@ mod tests {
             to: to.into(),
             mode: "transit".into(),
             duration_min: None,
+            skipped: false,
+            via: Vec::new(),
         }
     }
 
@@ -3627,6 +3968,8 @@ mod tests {
                 seg(2, "hotel", "Fushimi Inari"),
             ],
             pois: Vec::new(),
+            skipped_pois: Vec::new(),
+            act_pins: Vec::new(),
             dest_pois: vec![
                 poi("kinkakuji", "Kinkakuji", KINKAKU.0, KINKAKU.1),
                 poi("kiyomizu", "Kiyomizu", KIYOMIZU.0, KIYOMIZU.1),
@@ -3667,6 +4010,7 @@ mod tests {
             kind,
             day,
             label: String::new(),
+        pin_only: false,
         }
     }
 
@@ -4223,6 +4567,7 @@ mod tests {
             kind,
             day: Some(day),
             label: format!("{lat},{lon}"),
+        pin_only: false,
         };
         // Far enough apart that no pin is decluttered off its anchor.
         let points = vec![
@@ -4346,6 +4691,7 @@ mod tests {
             day: None,
             label: "test".into(),
             color: [0; 3],
+            pin_only: false,
         };
         let hotels = vec![point(35.0, Kind::Hotel)];
         let local = vec![point(35.3, Kind::Sightseeing), point(36.0, Kind::Airport)];
@@ -4370,6 +4716,7 @@ mod tests {
             day: None,
             label: "test".into(),
             color: [0; 3],
+            pin_only: false,
         };
         let hotel = point(35.0, Kind::Hotel);
         let air = point(34.6, Kind::Airport);
@@ -4417,6 +4764,7 @@ mod tests {
             day: None,
             label: "test".into(),
             color: [0; 3],
+            pin_only: false,
         };
         let hotel = point(35.0, Kind::Hotel);
         let air = point(34.6, Kind::Airport);
@@ -4427,6 +4775,7 @@ mod tests {
             day: None,
             label: "test".into(),
             color: [60, 180, 75],
+            pin_only: false,
         };
         // Sightseeing day: HOTEL + DESTINATION in the day's color.
         assert_eq!(
@@ -4580,6 +4929,76 @@ mod tests {
     }
 
     #[test]
+    fn match_leg_rejects_drift_on_a_leg_shorter_than_the_drift() {
+        // kyoto-nov-2026 day 5: 第一旭 → 京都車站 (a 416 m walk) reused the
+        // leg cached from the stray "hotel|Kyoto" geocode (34.99104), 499 m
+        // from 第一旭 — the drawn road started north of 七条通.
+        let bogus = [leg(
+            "34.99104,135.76116>34.98535,135.75877|osrm-demo|driving",
+            (34.9910409, 135.761165),
+            (34.9853497, 135.758766),
+        )];
+        let asahi = (34.986687, 135.7624885);
+        let station = (34.9852246, 135.7582872);
+        let hotel = (34.9878078, 135.7615257);
+        assert!(match_leg(&bogus, asahi, station).is_none());
+        // Every hotel → station commute leg reused the same bogus leg (361 m off).
+        assert!(match_leg(&bogus, hotel, station).is_none());
+        // Day 6: a 208 m walk 三千院 → 宝泉院 reused a leg 437 m off at one end.
+        let sanzen = leg(
+            "35.11902,135.83018>35.11964,135.83492|osrm-demo|driving",
+            (35.11902, 135.83018),
+            (35.11964, 135.83492),
+        );
+        assert!(match_leg(&[sanzen], (35.11964, 135.83492), (35.12135, 135.83400)).is_none());
+    }
+
+    #[test]
+    fn match_leg_keeps_small_drift_on_a_short_leg() {
+        // 一福茶屋 → 寂光院: a 1.3 km leg whose cached start drifted 115 m.
+        let l = leg(
+            "35.11964,135.83492>35.12406,135.82082|osrm-demo|driving",
+            (35.11964, 135.83492),
+            (35.12406, 135.82082),
+        );
+        let from = (35.11903, 135.83391); // 一福茶屋, ~115 m from the cached start
+        assert!(haversine_m(from, l.from) > 100.0);
+        assert!(match_leg(&[l], from, (35.12406, 135.82082)).is_some());
+    }
+
+    #[test]
+    fn leg_match_radius_scales_with_the_pair_up_to_the_cap() {
+        let a = (35.0, 135.0);
+        assert_eq!(leg_match_radius_m(a, a), 0.0);
+        let r = leg_match_radius_m(a, (35.0036, 135.0)); // ~400 m apart
+        assert!((39.0..=41.0).contains(&r), "got {r}");
+        assert_eq!(leg_match_radius_m(a, (35.2, 135.2)), MATCH_RADIUS_M);
+    }
+
+    #[tokio::test]
+    async fn a_bare_stay_word_without_a_unique_hotel_is_never_geocoded() {
+        // The resolver would answer "hotel" with an arbitrary first hit; it
+        // must not be asked at all unless the plan has exactly one hotel.
+        let bogus = (34.9910409, 135.761165);
+        let mut net = FakeNet {
+            coords: HashMap::from([("hotel", bogus), ("飯店", bogus), ("APA Hotel", HOTEL)]),
+            misses: Vec::new(),
+            vias: Vec::new(),
+        };
+        let two = vec!["APA Hotel".to_string(), "Hearton Hotel".to_string()];
+        for hotels in [Vec::new(), two] {
+            for label in ["hotel", "Hotel", "飯店", "酒店", "賓館", "Inn"] {
+                let got = resolve_segment_label(&mut net, label, &[], &hotels).await.unwrap();
+                assert_eq!(got, None, "{label} with {} hotels", hotels.len());
+            }
+        }
+        assert!(net.take_misses().is_empty(), "no geocode lookup may be attempted");
+        let one = vec!["APA Hotel".to_string()];
+        let got = resolve_segment_label(&mut net, "hotel", &[], &one).await.unwrap();
+        assert_eq!(got, Some((HOTEL.0, HOTEL.1, Kind::Hotel)));
+    }
+
+    #[test]
     fn match_leg_prefers_closest() {
         let near = leg("near", (35.1000, 135.1000), (35.2000, 135.2000));
         let far = leg("far", (35.1010, 135.1010), (35.2020, 135.2020));
@@ -4620,8 +5039,8 @@ mod tests {
     #[test]
     fn padded_bounds_pads_by_span_fraction() {
         let points = vec![
-            Point { lat: 35.0, lon: 135.0, color: [0, 0, 0], kind: Kind::Sightseeing, day: None, label: String::new() },
-            Point { lat: 35.1, lon: 135.2, color: [0, 0, 0], kind: Kind::Sightseeing, day: None, label: String::new() },
+            Point { lat: 35.0, lon: 135.0, color: [0, 0, 0], kind: Kind::Sightseeing, day: None, label: String::new(), pin_only: false },
+            Point { lat: 35.1, lon: 135.2, color: [0, 0, 0], kind: Kind::Sightseeing, day: None, label: String::new(), pin_only: false },
         ];
         let (s, w, n, e) = padded_bounds(&points, &[]);
         assert!((s - 34.98).abs() < 1e-9, "south pad = 0.02 (20% of 0.1°): {s}");
@@ -4662,8 +5081,8 @@ mod tests {
         // Two pins, no routes: e.g. an airport inset whose legs both end at the
         // hotel (KIX → hotel, hotel → ITM) keeps the two terminals unjoined.
         let points = vec![
-            Point { lat: 34.43, lon: 135.23, color: [230, 25, 75], kind: Kind::Airport, day: Some(1), label: String::new() },
-            Point { lat: 34.79, lon: 135.44, color: [230, 25, 75], kind: Kind::Airport, day: Some(1), label: String::new() },
+            Point { lat: 34.43, lon: 135.23, color: [230, 25, 75], kind: Kind::Airport, day: Some(1), label: String::new(), pin_only: false },
+            Point { lat: 34.79, lon: 135.44, color: [230, 25, 75], kind: Kind::Airport, day: Some(1), label: String::new(), pin_only: false },
         ];
         let connector = |kind| {
             let rgba = decode_rgba_png(&render_png("T", &points, &[], &[], None, kind).unwrap()).unwrap();
@@ -4676,8 +5095,8 @@ mod tests {
     #[test]
     fn render_png_with_road_web_changes_output() {
         let points = vec![
-            Point { lat: 35.0, lon: 135.0, color: [200, 50, 120], kind: Kind::Sightseeing, day: None, label: String::new() },
-            Point { lat: 35.01, lon: 135.01, color: [200, 50, 120], kind: Kind::Sightseeing, day: None, label: String::new() },
+            Point { lat: 35.0, lon: 135.0, color: [200, 50, 120], kind: Kind::Sightseeing, day: None, label: String::new(), pin_only: false },
+            Point { lat: 35.01, lon: 135.01, color: [200, 50, 120], kind: Kind::Sightseeing, day: None, label: String::new(), pin_only: false },
         ];
         let roads = vec![RoadWay {
             points: vec![(35.0, 135.0), (35.005, 135.008), (35.01, 135.01)],
@@ -4692,8 +5111,8 @@ mod tests {
     #[test]
     fn render_png_with_basemap_replaces_grid_background() {
         let points = vec![
-            Point { lat: 35.0, lon: 135.0, color: [200, 50, 120], kind: Kind::Sightseeing, day: None, label: String::new() },
-            Point { lat: 35.01, lon: 135.01, color: [200, 50, 120], kind: Kind::Sightseeing, day: None, label: String::new() },
+            Point { lat: 35.0, lon: 135.0, color: [200, 50, 120], kind: Kind::Sightseeing, day: None, label: String::new(), pin_only: false },
+            Point { lat: 35.01, lon: 135.01, color: [200, 50, 120], kind: Kind::Sightseeing, day: None, label: String::new(), pin_only: false },
         ];
         let mut base = vec![255u8; (WIDTH * HEIGHT * 4) as usize];
         for i in 0..(WIDTH * HEIGHT) as usize {
@@ -4711,8 +5130,8 @@ mod tests {
     #[test]
     fn basemap_bbox_covers_full_canvas_in_mercator_meters() {
         let points = vec![
-            Point { lat: 35.0, lon: 135.0, color: [0, 0, 0], kind: Kind::Sightseeing, day: None, label: String::new() },
-            Point { lat: 35.1, lon: 135.2, color: [0, 0, 0], kind: Kind::Sightseeing, day: None, label: String::new() },
+            Point { lat: 35.0, lon: 135.0, color: [0, 0, 0], kind: Kind::Sightseeing, day: None, label: String::new(), pin_only: false },
+            Point { lat: 35.1, lon: 135.2, color: [0, 0, 0], kind: Kind::Sightseeing, day: None, label: String::new(), pin_only: false },
         ];
         let p = map_projection(&points, &[]);
         let (min_x, min_y, max_x, max_y) = basemap_bbox(&p);
@@ -4934,6 +5353,7 @@ mod tests {
             kind: Kind::Sightseeing,
             day: Some(day),
             label: String::new(),
+        pin_only: false,
         };
         // Day 1 and day 8 share DAY_COLORS[0]; the legend differs, so must the hash.
         assert_ne!(
@@ -4953,6 +5373,7 @@ mod tests {
             kind,
             day,
             label: String::new(),
+        pin_only: false,
         };
         // Day 8 shares day 1's color; the legend must still name both, in
         // day order, once each, and skip the day-less hotel pin. An airport
@@ -4982,6 +5403,7 @@ mod tests {
             kind: Kind::Sightseeing,
             day: None,
             label: "金閣寺".into(),
+        pin_only: false,
         };
         let renamed = Point { label: "Kinkaku-ji".into(), ..base.clone() };
         assert_eq!(
@@ -5000,6 +5422,7 @@ mod tests {
                 kind: Kind::Sightseeing,
                 day: None,
                 label: String::new(),
+            pin_only: false,
             },
             Point {
                 lat: 35.1,
@@ -5008,6 +5431,7 @@ mod tests {
                 kind: Kind::Hotel,
                 day: None,
                 label: String::new(),
+            pin_only: false,
             },
         ];
         let routes = vec![RouteLine {
@@ -5022,5 +5446,464 @@ mod tests {
         moved[0].lat = 35.01;
         let c = map_input_sha256("Day 1 route", MapKind::Day, &moved, &routes);
         assert_ne!(a, c);
+    }
+    /// In-memory SQLite with only the columns the three map-input queries read:
+    /// the real SQL runs, no Turso, nothing to tear down.
+    async fn record_fixture_db() -> Connection {
+        let c = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .unwrap()
+            .connect()
+            .unwrap();
+        c.execute_batch(
+            "CREATE TABLE days (plan_id TEXT, destination TEXT, day_number INTEGER, variant_of INTEGER);
+             CREATE TABLE day_route_segments (plan_id TEXT, destination TEXT, day_number INTEGER, sort_order INTEGER,
+               from_place TEXT, to_place TEXT, mode TEXT, duration_min INTEGER, record_status TEXT);
+             CREATE TABLE day_route_segment_via (plan_id TEXT, destination TEXT, day_number INTEGER, sort_order INTEGER,
+               via_order INTEGER, lat REAL, lon REAL);
+             CREATE TABLE activities (id TEXT, plan_id TEXT, destination TEXT, day_number INTEGER, sort_order INTEGER,
+               title TEXT, poi_id TEXT, record_status TEXT);
+             CREATE TABLE destination_pois (slug TEXT, poi_id TEXT, title TEXT, lat REAL, lon REAL);
+             INSERT INTO days VALUES ('p','d',1,NULL);
+             INSERT INTO destination_pois VALUES ('d','kinkakuji','Kinkakuji',35.0394,135.7292);
+             INSERT INTO destination_pois VALUES ('d','kiyomizu','Kiyomizu',34.9949,135.7850);
+             INSERT INTO day_route_segments VALUES ('p','d',1,0,'hotel','Kinkakuji','transit',NULL,NULL);
+             INSERT INTO day_route_segments VALUES ('p','d',1,1,'Kinkakuji','Kiyomizu','transit',NULL,NULL);
+             INSERT INTO activities VALUES ('a1','p','d',1,0,'Kinkakuji','kinkakuji',NULL);
+             INSERT INTO activities VALUES ('a2','p','d',1,1,'Kiyomizu','kiyomizu',NULL);",
+        )
+        .await
+        .unwrap();
+        c
+    }
+
+    /// Map inputs exactly as `MapSource::load` reads them, assembled.
+    async fn map_inputs(c: &Connection) -> (MapSource, HashMap<String, PlannedMap>) {
+        let mut src = fixture_source("Kiyomizu");
+        src.days = vec![1];
+        src.segments = query_segments(c, "p", "d").await.unwrap();
+        src.pois = query_pois(c, "p", "d").await.unwrap();
+        src.skipped_pois = query_skipped_pois(c, "p", "d").await.unwrap();
+        src.route_endpoints = query_route_endpoints(c, "p", "d").await.unwrap();
+        let maps = assembled(&src, &mut fake_net()).await;
+        (src, maps)
+    }
+
+    /// (pin labels, line count) a map draws; None when the map is skipped.
+    fn drawn_in(maps: &HashMap<String, PlannedMap>, key: &str) -> Option<(Vec<String>, usize)> {
+        match &maps[key].plan {
+            MapPlan::Render { points, routes, .. } => {
+                Some((points.iter().map(|p| p.label.clone()).collect(), routes.len()))
+            }
+            MapPlan::Skip { .. } => None,
+        }
+    }
+
+    fn pins(v: &[&str], lines: usize) -> Option<(Vec<String>, usize)> {
+        Some((v.iter().map(|s| s.to_string()).collect(), lines))
+    }
+
+    async fn set(c: &Connection, sql: &str) {
+        c.execute_batch(sql).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn skipped_leg_and_activity_not_in_map_inputs() {
+        let c = record_fixture_db().await;
+        let (src0, maps0) = map_inputs(&c).await;
+        assert_eq!((src0.segments.len(), src0.pois.len(), src0.route_endpoints.len()), (2, 2, 4));
+
+        // done and NULL stay in; only 'skipped' drops out.
+        set(&c, "UPDATE day_route_segments SET record_status='done' WHERE sort_order=0;
+                 UPDATE activities SET record_status='done' WHERE id='a1';").await;
+        let (src_done, maps_done) = map_inputs(&c).await;
+        assert_eq!((src_done.pois.len(), src_done.skipped_pois.len(), src_done.route_endpoints.len()), (2, 0, 4));
+        assert_eq!(drawn_in(&maps_done, "day-1.png"), drawn_in(&maps0, "day-1.png"));
+        assert_eq!(drawn_in(&maps_done, "plan.png"), drawn_in(&maps0, "plan.png"));
+
+        set(&c, "UPDATE day_route_segments SET record_status='skipped' WHERE sort_order=1;
+                 UPDATE activities SET record_status='skipped' WHERE id='a2';").await;
+        let (src, maps1) = map_inputs(&c).await;
+        assert_eq!(src.pois.len(), 1);
+        assert_eq!(src.pois[0].1, "Kinkakuji");
+        assert_eq!(src.route_endpoints, ["hotel", "Kinkakuji"], "logistics endpoints drop the skipped leg");
+        assert_ne!(maps0["day-1.png"].input_sha256(), maps1["day-1.png"].input_sha256());
+    }
+
+    #[tokio::test]
+    async fn skipped_activity_that_is_a_route_end_leaves_day_and_plan_maps() {
+        let c = record_fixture_db().await;
+        let (_, maps0) = map_inputs(&c).await;
+        assert_eq!(drawn_in(&maps0, "day-1.png"), pins(&["Kinkakuji", "Kiyomizu"], 1));
+        // Only the activity is skipped; the route segments are untouched.
+        set(&c, "UPDATE activities SET record_status='skipped' WHERE id='a2';").await;
+        let (src, maps1) = map_inputs(&c).await;
+        assert!(src.segments.iter().all(|s| !s.skipped));
+        for key in ["day-1.png", "plan.png"] {
+            let (labels, lines) = drawn_in(&maps1, key).unwrap();
+            assert!(!labels.iter().any(|l| l == "Kiyomizu"), "{key} still pins the skipped stop: {labels:?}");
+            assert_eq!(lines, 0, "{key} still draws a leg to the skipped stop");
+            assert_ne!(maps0[key].input_sha256(), maps1[key].input_sha256(), "{key} hash");
+        }
+        // done keeps the pin.
+        set(&c, "UPDATE activities SET record_status='done' WHERE id='a2';").await;
+        let (_, maps2) = map_inputs(&c).await;
+        assert_eq!(maps2["day-1.png"].input_sha256(), maps0["day-1.png"].input_sha256());
+        assert_eq!(maps2["plan.png"].input_sha256(), maps0["plan.png"].input_sha256());
+    }
+
+    #[tokio::test]
+    async fn all_legs_skipped_does_not_relink_through_poi_fallback() {
+        let c = record_fixture_db().await;
+        // Day 1 has a single leg; activities are unrecorded.
+        set(&c, "DELETE FROM day_route_segments WHERE sort_order=1;").await;
+        let (_, maps0) = map_inputs(&c).await;
+        assert_eq!(drawn_in(&maps0, "day-1.png"), pins(&["Kinkakuji"], 0));
+        set(&c, "UPDATE day_route_segments SET record_status='skipped';").await;
+        let (_, maps1) = map_inputs(&c).await;
+        // Both unrecorded activities still pin, but nothing connects them.
+        assert_eq!(drawn_in(&maps1, "day-1.png"), pins(&["Kinkakuji", "Kiyomizu"], 0));
+        assert_eq!(drawn_in(&maps1, "plan.png").unwrap().1, 0, "plan.png must not re-link");
+        assert_ne!(maps0["day-1.png"].input_sha256(), maps1["day-1.png"].input_sha256());
+        assert_ne!(maps0["plan.png"].input_sha256(), maps1["plan.png"].input_sha256());
+        // A day with no segments at all still falls back and links its POIs.
+        set(&c, "DELETE FROM day_route_segments;").await;
+        let (_, maps2) = map_inputs(&c).await;
+        assert_eq!(drawn_in(&maps2, "day-1.png"), pins(&["Kinkakuji", "Kiyomizu"], 1));
+    }
+    /// Day 1 = A → B, B → C, C → D (four POIs); `mid_skipped` marks B → C.
+    fn chain_source(mid_skipped: bool, excursion: bool) -> MapSource {
+        let mut src = fixture_source("Kiyomizu");
+        src.days = vec![1];
+        src.dest_pois = vec![
+            poi("a", "Alpha", 35.040, 135.730),
+            poi("b", "Bravo", 35.030, 135.760),
+            poi("c", "Charlie", 35.020, 135.790),
+            poi("d", "Delta", 35.010, 135.820),
+        ];
+        src.segments = vec![seg(1, "Alpha", "Bravo"), seg(1, "Bravo", "Charlie"), seg(1, "Charlie", "Delta")];
+        src.segments[1].skipped = mid_skipped;
+        src.excursion = if excursion { HashSet::from([1]) } else { HashSet::new() };
+        src
+    }
+
+    fn lines_of(maps: &HashMap<String, PlannedMap>, key: &str) -> Vec<Vec<(f64, f64)>> {
+        match &maps[key].plan {
+            MapPlan::Render { routes, .. } => routes.iter().map(|r| r.points.clone()).collect(),
+            MapPlan::Skip { .. } => panic!("{key} skipped"),
+        }
+    }
+
+    #[tokio::test]
+    async fn skipped_middle_leg_is_not_bridged_on_day_plan_and_excursion_maps() {
+        let at = |lat: f64, lon: f64| (lat, lon);
+        let ab = vec![at(35.040, 135.730), at(35.030, 135.760)];
+        let cd = vec![at(35.020, 135.790), at(35.010, 135.820)];
+        for (excursion, plan_key) in [(false, "plan.png"), (true, "plan-excursion.png")] {
+            let full = assembled(&chain_source(false, excursion), &mut fake_net()).await;
+            let cut = assembled(&chain_source(true, excursion), &mut fake_net()).await;
+            assert_eq!(lines_of(&full, "day-1.png").len(), 3);
+            for key in ["day-1.png", plan_key] {
+                let lines = lines_of(&cut, key);
+                assert_eq!(lines, vec![ab.clone(), cd.clone()], "{key} (excursion={excursion}) keeps A-B and C-D only");
+                assert_ne!(full[key].input_sha256(), cut[key].input_sha256(), "{key} hash must change");
+            }
+            // The pins are all still there: the stops were visited, only the leg was not.
+            assert_eq!(drawn_in(&cut, "day-1.png").unwrap().0.len(), 4);
+        }
+        // done / NULL legs: identical to the unmarked day.
+        let a = assembled(&chain_source(false, false), &mut fake_net()).await;
+        let b = assembled(&chain_source(false, false), &mut fake_net()).await;
+        assert_eq!(a["plan.png"].input_sha256(), b["plan.png"].input_sha256());
+    }
+    /// Five stops A..E on day 1 with the given legs; `pin_skipped` lists skipped activity stops.
+    fn legs_source(legs: &[(&str, &str, bool)], pin_skipped: &[(f64, f64)], excursion: bool) -> MapSource {
+        let mut src = chain_source(false, excursion);
+        src.dest_pois.push(poi("e", "Echo", 35.000, 135.850));
+        src.segments = legs
+            .iter()
+            .map(|(a, b, skipped)| {
+                let mut s = seg(1, a, b);
+                s.skipped = *skipped;
+                s
+            })
+            .collect();
+        src.skipped_pois = pin_skipped.iter().map(|(la, lo)| (1, *la, *lo)).collect();
+        src
+    }
+
+    const PA: (f64, f64) = (35.040, 135.730);
+    const PB: (f64, f64) = (35.030, 135.760);
+    const PC: (f64, f64) = (35.020, 135.790);
+    const PD: (f64, f64) = (35.010, 135.820);
+    const PE: (f64, f64) = (35.000, 135.850);
+
+    #[tokio::test]
+    async fn skip_days_draw_only_live_legs_never_invented_ones() {
+        for (excursion, plan_key) in [(false, "plan.png"), (true, "plan-excursion.png")] {
+            // 1: B's activity skipped, all legs live -> no A→C bridge; only C→D survives.
+            let legs = [("Alpha", "Bravo", false), ("Bravo", "Charlie", false), ("Charlie", "Delta", false)];
+            let full = assembled(&legs_source(&legs, &[], excursion), &mut fake_net()).await;
+            let cut = assembled(&legs_source(&legs, &[PB], excursion), &mut fake_net()).await;
+            for key in ["day-1.png", plan_key] {
+                assert_eq!(lines_of(&cut, key), vec![vec![PC, PD]], "{key} excursion={excursion}");
+                assert_ne!(full[key].input_sha256(), cut[key].input_sha256(), "{key} hash");
+            }
+            // 2: live A→B, skipped B→C, live B→D, live C→E -> no D→C, no B→C.
+            let legs = [("Alpha", "Bravo", false), ("Bravo", "Charlie", true), ("Bravo", "Delta", false), ("Charlie", "Echo", false)];
+            let unmarked = [("Alpha", "Bravo", false), ("Bravo", "Charlie", false), ("Bravo", "Delta", false), ("Charlie", "Echo", false)];
+            let base = assembled(&legs_source(&unmarked, &[], excursion), &mut fake_net()).await;
+            let cut = assembled(&legs_source(&legs, &[], excursion), &mut fake_net()).await;
+            for key in ["day-1.png", plan_key] {
+                assert_eq!(
+                    lines_of(&cut, key),
+                    vec![vec![PA, PB], vec![PB, PD], vec![PC, PE]],
+                    "{key} excursion={excursion}"
+                );
+                assert_ne!(base[key].input_sha256(), cut[key].input_sha256(), "{key} hash");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn day_without_skips_still_chains_its_points() {
+        let legs = [("Alpha", "Bravo", false), ("Bravo", "Charlie", false), ("Charlie", "Delta", false)];
+        let maps = assembled(&legs_source(&legs, &[], false), &mut fake_net()).await;
+        let chain = vec![vec![PA, PB], vec![PB, PC], vec![PC, PD]];
+        assert_eq!(lines_of(&maps, "day-1.png"), chain);
+        assert_eq!(lines_of(&maps, "plan.png"), chain);
+    }
+    /// Hotel legs: the day and plan maps never draw them (sightseeing stops only,
+    /// with or without a skip); the commute map keeps the hotel→first-stop leg on
+    /// a skip day. A skip must not change which kinds of stop each map draws.
+    #[tokio::test]
+    async fn hotel_legs_on_skip_day_match_the_unmarked_day() {
+        let hotel_legs = [("hotel", "Alpha", false), ("Alpha", "Bravo", false), ("Bravo", "Charlie", false), ("Charlie", "hotel", false)];
+        let plain = assembled(&legs_source(&hotel_legs, &[], false), &mut fake_net()).await;
+        let skip = assembled(&legs_source(&hotel_legs, &[PC], false), &mut fake_net()).await;
+        for key in ["day-1.png", "plan.png"] {
+            for m in [&plain, &skip] {
+                assert!(lines_of(m, key).iter().all(|l| !l.contains(&HOTEL)), "{key} draws hotel lines");
+                assert!(!drawn_in(m, key).unwrap().0.iter().any(|l| l == "APA Hotel"), "{key} pins the hotel");
+            }
+        }
+        // Unmarked: A→B→C. Skip C: only A→B; the live hotel→A leg stays on the commute map.
+        assert_eq!(lines_of(&plain, "day-1.png"), vec![vec![PA, PB], vec![PB, PC]]);
+        assert_eq!(lines_of(&skip, "day-1.png"), vec![vec![PA, PB]]);
+        assert_eq!(lines_of(&skip, "plan.png"), vec![vec![PA, PB]]);
+        assert!(
+            lines_of(&skip, "day-1-logistics.png").iter().any(|l| l.contains(&HOTEL) && l.contains(&PA)),
+            "hotel→A leg missing from the skip day's commute map"
+        );
+    }
+    #[tokio::test]
+    async fn skipped_leg_is_not_redrawn_on_commute_or_away_maps() {
+        // Commute map: hotel→Alpha skipped; C→hotel is derived (no such segment).
+        let marked = |first_skipped: bool| {
+            [("hotel", "Alpha", first_skipped), ("Alpha", "Bravo", false), ("Bravo", "Charlie", false), ("hotel", "Bravo", false)]
+        };
+        let plain = assembled(&legs_source(&marked(false), &[], false), &mut fake_net()).await;
+        let skip = assembled(&legs_source(&marked(true), &[], false), &mut fake_net()).await;
+        let key = "day-1-logistics.png";
+        assert_eq!(lines_of(&plain, key), vec![vec![HOTEL, PA], vec![PC, HOTEL]]);
+        assert_eq!(lines_of(&skip, key), vec![vec![PC, HOTEL]], "skipped hotel→A is redrawn, or derived C→hotel lost");
+        assert_ne!(plain[key].input_sha256(), skip[key].input_sha256());
+
+        // Away map: Seoul→Daegu live, Daegu→Busan skipped, Busan→Gimhae live.
+        const SEOUL: (f64, f64) = (37.5665, 126.9780);
+        const DAEGU: (f64, f64) = (35.8714, 128.6014);
+        let away_src = |mid_skipped: bool| {
+            let mut src = fixture_source("Kiyomizu");
+            let mut mid = seg(1, "Daegu", "Busan");
+            mid.skipped = mid_skipped;
+            src.segments.splice(0..0, [seg(1, "Seoul", "Daegu"), mid, seg(1, "Busan", "Gimhae Airport")]);
+            let mut net = fake_net();
+            net.coords.extend([("Seoul", SEOUL), ("Daegu", DAEGU), ("Busan", BUSAN), ("Gimhae Airport", GIMHAE)]);
+            (src, net)
+        };
+        let (src, mut net) = away_src(false);
+        let plain = assembled(&src, &mut net).await;
+        let (src, mut net) = away_src(true);
+        let skip = assembled(&src, &mut net).await;
+        let key = "day-1-away.png";
+        assert_eq!(lines_of(&plain, key).len(), 3);
+        assert_eq!(
+            lines_of(&skip, key),
+            vec![vec![SEOUL, DAEGU], vec![BUSAN, GIMHAE]],
+            "skipped Daegu→Busan is chained back"
+        );
+        assert_ne!(plain[key].input_sha256(), skip[key].input_sha256());
+    }
+
+    // ── activity pins (spec 2026-11-20 §2) ───────────────────────────────
+
+    /// `m` metres north of `lat` (1 degree of latitude = 111,195 m on the haversine sphere).
+    fn north(c: (f64, f64), m: f64) -> (f64, f64) {
+        (c.0 + m / 111_195.08, c.1)
+    }
+
+    fn act(day: i64, label: &str, c: (f64, f64)) -> ActPin {
+        ActPin { day, label: label.into(), lat: c.0, lon: c.1 }
+    }
+
+    fn day_map<'a>(maps: &'a HashMap<String, PlannedMap>, key: &str) -> (&'a Vec<Point>, &'a Vec<RouteLine>) {
+        match &maps[key].plan {
+            MapPlan::Render { points, routes, .. } => (points, routes),
+            MapPlan::Skip { reason, .. } => panic!("{key} skipped: {reason}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_pins_are_drawn_numbered_after_route_stops_but_add_no_lines() {
+        let base = assembled(&fixture_source("Kiyomizu"), &mut fake_net()).await;
+        let (base_pts, base_routes) = day_map(&base, "day-1.png");
+        let mut src = fixture_source("Kiyomizu");
+        src.act_pins = vec![
+            act(1, "川岩", north(KINKAKU, 5_000.0)),
+            act(1, "滿山望海", north(KIYOMIZU, 6_000.0)),
+        ];
+        let maps = assembled(&src, &mut fake_net()).await;
+        let (pts, routes) = day_map(&maps, "day-1.png");
+        assert_eq!(pts.len(), base_pts.len() + 2);
+        // bite: a pin that joined the road chain would add RouteLines.
+        assert_eq!(routes.len(), base_routes.len(), "pins must not add or lengthen road lines");
+        assert!(pts[pts.len() - 2..].iter().all(|p| p.pin_only));
+        assert!(pts[..pts.len() - 2].iter().all(|p| !p.pin_only));
+        let legend = legend_of(&maps["day-1.png"]);
+        let nos: Vec<i64> = legend.iter().map(|r| r.pin_no).collect();
+        assert_eq!(nos, (1..=pts.len() as i64).collect::<Vec<_>>(), "numbering continues after route stops");
+        assert_eq!(legend[legend.len() - 2].label, "川岩");
+        assert_eq!(legend[legend.len() - 1].label, "滿山望海");
+    }
+
+    #[tokio::test]
+    async fn a_day_with_only_activity_pins_numbers_them_from_one() {
+        let mut src = fixture_source("Kiyomizu");
+        src.days = vec![1];
+        src.segments.clear();
+        src.route_endpoints.clear();
+        src.act_pins = vec![
+            act(1, "川岩", north(KINKAKU, 2_000.0)),
+            act(1, "三民大飯店", north(KINKAKU, 4_000.0)),
+        ];
+        let maps = assembled(&src, &mut fake_net()).await;
+        let (pts, routes) = day_map(&maps, "day-1.png");
+        assert_eq!(pts.len(), 2);
+        assert!(routes.is_empty(), "two pins and no route segment draw no line");
+        let nos: Vec<i64> = legend_of(&maps["day-1.png"]).iter().map(|r| r.pin_no).collect();
+        assert_eq!(nos, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn activity_pin_dedupe_boundary_is_120_m() {
+        // 119 m from a route stop → folded into it; 121 m → its own pin.
+        for (m, extra) in [(119.0, 0usize), (121.0, 1usize)] {
+            let base = assembled(&fixture_source("Kiyomizu"), &mut fake_net()).await;
+            let n0 = day_map(&base, "day-1.png").0.len();
+            let mut src = fixture_source("Kiyomizu");
+            src.act_pins = vec![act(1, "近い", north(KINKAKU, m))];
+            let maps = assembled(&src, &mut fake_net()).await;
+            assert_eq!(day_map(&maps, "day-1.png").0.len(), n0 + extra, "{m} m");
+        }
+        assert_eq!(ACTIVITY_PIN_DEDUPE_M, 120.0);
+    }
+
+    #[tokio::test]
+    async fn identical_coordinate_pins_and_a_far_pin_dedupe_among_themselves() {
+        let mut src = fixture_source("Kiyomizu");
+        let far = north(KINKAKU, 3_000.0);
+        src.act_pins = vec![act(1, "A", far), act(1, "B", far), act(1, "C", north(far, 90.0))];
+        let maps = assembled(&src, &mut fake_net()).await;
+        let (pts, _) = day_map(&maps, "day-1.png");
+        let pins: Vec<&str> = pts.iter().filter(|p| p.pin_only).map(|p| p.label.as_str()).collect();
+        assert_eq!(pins, vec!["A"], "same point and within 120 m of the first → first label kept");
+    }
+
+    #[tokio::test]
+    async fn a_pin_beyond_the_hub_gate_goes_to_the_away_map_not_the_day_map() {
+        let mut src = fixture_source("Kiyomizu");
+        src.act_pins = vec![act(1, "遠方", BUSAN)];
+        let maps = assembled(&src, &mut fake_net()).await;
+        let base = assembled(&fixture_source("Kiyomizu"), &mut fake_net()).await;
+        assert_eq!(day_map(&maps, "day-1.png").0.len(), day_map(&base, "day-1.png").0.len());
+        let (away, away_routes) = day_map(&maps, "day-1-away.png");
+        assert_eq!(away.len(), 1);
+        assert!(away[0].pin_only && away_routes.is_empty());
+    }
+
+    #[test]
+    fn map_input_hash_is_sensitive_to_pin_only() {
+        let a = pt(KINKAKU, Kind::Sightseeing, Some(1));
+        let mut b = a.clone();
+        b.pin_only = true;
+        assert_ne!(
+            map_input_sha256("t", MapKind::Day, &[a.clone()], &[]),
+            map_input_sha256("t", MapKind::Day, &[b], &[])
+        );
+    }
+
+    #[test]
+    fn render_rev_was_bumped_for_activity_pins() {
+        assert!(RENDER_REV.contains("activity-pins"), "{RENDER_REV}");
+    }
+
+    /// H1: a pin ordered before the first / after the last route sight must not become
+    /// the day's first/last sight in the hotel commute map.
+    #[test]
+    fn day_logistics_legs_ignore_activity_pins() {
+        let hotel = pt(HOTEL, Kind::Hotel, Some(1));
+        let s1 = pt(KINKAKU, Kind::Sightseeing, Some(1));
+        let s2 = pt(KIYOMIZU, Kind::Sightseeing, Some(1));
+        let mut first = pt(north(KINKAKU, 9_000.0), Kind::Sightseeing, Some(1));
+        first.pin_only = true;
+        let mut last = pt(north(KIYOMIZU, 9_000.0), Kind::Sightseeing, Some(1));
+        last.pin_only = true;
+        let plain = day_logistics_legs(&[hotel.clone(), s1.clone(), s2.clone()]);
+        let with = day_logistics_legs(&[first.clone(), hotel.clone(), s1.clone(), s2.clone(), last.clone()]);
+        let key = |r: &(Vec<Point>, Vec<(Point, Point)>)| {
+            (
+                r.0.iter().map(|p| coord_key(p.lat, p.lon)).collect::<Vec<_>>(),
+                r.1.iter()
+                    .map(|(a, b)| (coord_key(a.lat, a.lon), coord_key(b.lat, b.lon)))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(key(&plain), key(&with));
+        // A day whose ONLY sight is a pin has no commute at all.
+        let only = day_logistics_legs(&[hotel.clone(), first]);
+        assert!(only.1.is_empty(), "{:?}", only.1);
+    }
+
+    #[test]
+    fn activity_pin_label_takes_first_line_without_inline_url() {
+        assert_eq!(activity_pin_label("川岩 https://example.com/x\n第二行"), "川岩");
+        assert_eq!(activity_pin_label("\n  滿山望海  \nnote"), "滿山望海");
+        assert_eq!(activity_pin_label("https://only.example"), "https://only.example");
+    }
+
+    #[tokio::test]
+    async fn stored_via_is_handed_to_the_resolver_with_the_resolved_endpoints() {
+        let mut src = fixture_source("Kiyomizu");
+        // Day 2: hotel → Fushimi Inari, with a stored via.
+        let via = vec![(34.99, 135.77), (34.98, 135.775)];
+        let idx = src.segments.iter().position(|s| s.day == 2).unwrap();
+        src.segments[idx].via = via.clone();
+        let mut net = fake_net();
+        assemble_maps(&src, &mut net, "p", "kyoto_2026").await.unwrap();
+        assert_eq!(net.vias.len(), 1, "only the segment that stores a via is noted");
+        assert_eq!(net.vias[0].0, HOTEL);
+        assert_eq!(net.vias[0].1, INARI);
+        assert_eq!(net.vias[0].2, via);
+    }
+
+    #[test]
+    fn via_for_miss_uses_the_stored_pair_and_nothing_else() {
+        let mut hints = HashMap::new();
+        let (f, t) = ((25.1, 121.5), (25.2, 121.6));
+        hints.insert((coord_key(f.0, f.1), coord_key(t.0, t.1)), vec![(25.15, 121.55)]);
+        assert_eq!(via_for_miss(&hints, f, t), vec![(25.15, 121.55)]);
+        assert!(via_for_miss(&hints, t, f).is_empty(), "direction matters");
+        assert!(via_for_miss(&HashMap::new(), f, t).is_empty());
     }
 }

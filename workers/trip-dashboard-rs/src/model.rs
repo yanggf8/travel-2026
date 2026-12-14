@@ -21,12 +21,22 @@ pub struct RouteSegment {
     pub notes: String,
     pub start_time: String,
     pub source: String,
+    pub record_status: String,
+    pub record_note: String,
+    /// `day_route_segments.sort_order` — the row's stable identity for
+    /// `data-seg-order` (the table has no id column).
+    pub sort_order: i64,
 }
 
 #[derive(Debug, Default, PartialEq, Clone)]
 pub struct Meal {
     pub text: String,
     pub source: String,
+    pub record_status: String,
+    pub record_note: String,
+    /// `session_meals.sort_order` — the row's stable identity for
+    /// `data-meal-order` (the table has no id column).
+    pub sort_order: i64,
 }
 
 /// One itinerary activity row, carrying the booking fields the pending-alert
@@ -39,16 +49,101 @@ pub struct Activity {
     pub book_by: String,
     pub booking_url: String,
     pub source: String,
+    pub record_status: String,
+    pub record_note: String,
+    /// `activities.id` — the row's stable identity for `data-activity-id`.
+    pub id: String,
+    /// `activities.notes` — free-form agent/user supplement (hours, parking…).
+    pub notes: String,
+    /// `activities.requested_by` — who asked for this stop (data; empty = nobody).
+    pub requested_by: String,
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Session {
     pub session_type: String, // morning|noon|afternoon|evening
     pub focus_zh: String,
+    /// `timesofday.time_range_start` / `_end` ("HH:MM", destination wall
+    /// clock); empty when unset. Drive the plan page's 現在・接下來 timeline
+    /// (render/now.rs).
+    pub time_start: String,
+    pub time_end: String,
     pub transit_zh: String,
     pub activities: Vec<Activity>,
     pub meals: Vec<Meal>,
     pub stops: Vec<Stop>,
+    pub record_summary_zh: String,
+}
+
+/// One `day_weather_sessions` row: a session's representative WMO code and rain.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SessionWeather {
+    /// morning | noon | afternoon | evening (the itinerary's session keys).
+    pub session: String,
+    pub weather_code: i64,
+    pub precip_mm: f64,
+    pub precip_max_mm_h: f64,
+}
+
+/// One `weather_providers` row (GLOBAL reference data): who the forecast came from
+/// and the licence to credit. Resolved onto a day as `Day.weather_provider`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct WeatherProvider {
+    pub provider_id: String,
+    pub name_zh: String,
+    pub name_en: String,
+    pub attribution_url: String,
+    pub license: String,
+    /// `weather_providers.license_url` — where the licence's terms live
+    /// (`set-weather-provider --license-url`). Empty → the licence renders as
+    /// plain text, never a link.
+    pub license_url: String,
+}
+
+/// Resolve each main day's weather provider: `days.weather_source_id` first, else
+/// the first stored session's `source`; matched against `weather_providers` rows.
+/// An id with no provider row (or no id) leaves `weather_provider` None — nothing
+/// renders, nothing fails.
+pub fn attach_weather_providers(days: &mut [Day], provider_rows: &[Row], session_rows: &[Row]) {
+    for d in days.iter_mut() {
+        let id = if !d.weather_source_id.is_empty() {
+            d.weather_source_id.clone()
+        } else {
+            session_rows
+                .iter()
+                .find(|r| i(r, "day_number") == d.day_number && !s(r, "source").is_empty())
+                .map(|r| s(r, "source"))
+                .unwrap_or_default()
+        };
+        if id.is_empty() {
+            continue;
+        }
+        d.weather_provider = provider_rows.iter().find(|r| s(r, "provider_id") == id).map(|r| WeatherProvider {
+            provider_id: id.clone(),
+            name_zh: s(r, "name_zh"),
+            name_en: s(r, "name_en"),
+            attribution_url: s(r, "attribution_url"),
+            license: s(r, "license"),
+            license_url: s(r, "license_url"),
+        });
+    }
+}
+
+/// Attach `day_weather_sessions` rows (already ordered by day, session) to the
+/// matching main days by day_number.
+pub fn attach_session_weather(days: &mut [Day], rows: &[Row]) {
+    for d in days.iter_mut() {
+        d.session_weather = rows
+            .iter()
+            .filter(|r| i(r, "day_number") == d.day_number)
+            .map(|r| SessionWeather {
+                session: s(r, "session"),
+                weather_code: i(r, "weather_code"),
+                precip_mm: f(r, "precip_mm").unwrap_or(0.0),
+                precip_max_mm_h: f(r, "precip_max_mm_h").unwrap_or(0.0),
+            })
+            .collect();
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -59,6 +154,19 @@ pub struct Day {
     pub theme: String,
     pub theme_zh: String,
     pub weather_label: String,
+    /// WMO weather code from `travel fetch-weather`; NULL stays None. The day card
+    /// renders its localized description via `i18n::wmo_weather`, falling back to
+    /// `weather_label` when the code is absent or unmapped.
+    pub weather_code: Option<i64>,
+    /// `days.weather_source_id` (the provider that wrote the forecast); "" when NULL.
+    pub weather_source_id: String,
+    /// `days.weather_sourced_at` (UTC ISO fetch time); "" when NULL.
+    pub weather_sourced_at: String,
+    /// `weather_sourced_at` formatted "MM/DD HH:MM" in the destination's timezone
+    /// (router, `tzfmt`); "" when unavailable — the attribution then omits the time.
+    pub weather_updated: String,
+    /// Provider resolved from `weather_providers` for the attribution line.
+    pub weather_provider: Option<WeatherProvider>,
     pub temp_low_c: Option<f64>,
     pub temp_high_c: Option<f64>,
     pub precipitation_pct: Option<f64>,
@@ -68,6 +176,9 @@ pub struct Day {
     pub variant_label: String,
     pub variant_label_zh: String,
     pub variants: Vec<Day>,
+    /// Per-session weather (`day_weather_sessions`, itinerary order). Empty when
+    /// `travel fetch-weather` stored none — nothing renders then.
+    pub session_weather: Vec<SessionWeather>,
     pub sessions: Vec<Session>, // ALWAYS 4: morning, noon, afternoon, evening
     pub route_segments: Vec<RouteSegment>,
     /// Map waypoints for this day (from day_landmarks, in sort_order). Listed under the day map.
@@ -118,6 +229,11 @@ pub fn build_sessions(activities: &[Row], meals: &[Row]) -> Vec<Session> {
                     book_by: s(r, "book_by"),
                     booking_url: s(r, "booking_url"),
                     source: s(r, "source"),
+                    record_status: s(r, "record_status"),
+                    record_note: s(r, "record_note"),
+                    id: s(r, "id"),
+                    notes: s(r, "notes"),
+                    requested_by: s(r, "requested_by"),
                 })
                 .collect(),
             meals: meals
@@ -126,6 +242,9 @@ pub fn build_sessions(activities: &[Row], meals: &[Row]) -> Vec<Session> {
                 .map(|r| Meal {
                     text: s(r, "meal"),
                     source: s(r, "source"),
+                    record_status: s(r, "record_status"),
+                    record_note: s(r, "record_note"),
+                    sort_order: i(r, "sort_order"),
                 })
                 .collect(),
             ..Default::default()
@@ -207,6 +326,10 @@ pub struct DomesticCandidate {
     pub price_source: String,
     /// Date the rate was read — rendered so a stale published price is visible as stale.
     pub price_checked_at: String,
+    /// Tax basis of the published rate: "incl" / "excl" render a basis chip in
+    /// the price note; "" (NULL) and any other value are unknown and render
+    /// nothing (the gap is tracked by `validate data`, not the card).
+    pub price_basis: String,
     pub source: String,
 }
 
@@ -235,12 +358,59 @@ pub struct CompanionOption {
     pub stops: Vec<CompanionStop>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PlanDocument {
+    pub doc_key: String,
+    pub kind: String,
+    pub label: String,
+    pub label_zh: String,
+    pub sort_order: i64,
+    pub r2_key: String,
+    /// Content hash of the stored PDF (`plan_documents.sha256`) — the voucher
+    /// link version key (`?v=<first 12>`), so a re-uploaded PDF gets a new
+    /// URL instead of a stale cache hit. Empty when unset → unversioned link.
+    pub sha256: String,
+    pub days: Vec<i64>,
+}
+
+pub fn plan_documents(document_rows: &[Row], day_rows: &[Row]) -> Vec<PlanDocument> {
+    let mut documents: Vec<PlanDocument> = document_rows
+        .iter()
+        .map(|row| PlanDocument {
+            doc_key: s(row, "doc_key"),
+            kind: s(row, "kind"),
+            label: s(row, "label"),
+            label_zh: s(row, "label_zh"),
+            sort_order: i(row, "sort_order"),
+            r2_key: s(row, "r2_key"),
+            sha256: s(row, "sha256"),
+            days: Vec::new(),
+        })
+        .collect();
+    for row in day_rows {
+        let key = s(row, "doc_key");
+        if let Some(document) = documents.iter_mut().find(|document| document.doc_key == key) {
+            document.days.push(i(row, "day_number"));
+        }
+    }
+    documents
+}
+
 #[derive(Debug, Default)]
 pub struct Plan {
     pub plan_id: String,
     pub display_name: String,
     pub start_date: String,
     pub end_date: String,
+    /// Destination IANA timezone (`destination_config.timezone`), the wall
+    /// clock the 現在・接下來 card and the weather "updated" stamp run on.
+    /// Empty when unset — then no live clock and no now card (never a
+    /// hardcoded zone).
+    pub timezone: String,
+    /// Destination center (`destination_config.lat/lon`, WGS84) — decides the
+    /// candidate minimap hub (the legend stop nearest it). None when either is
+    /// NULL, non-finite or out of range; the hub then uses the neighbor rule.
+    pub dest_center: Option<(f64, f64)>,
     pub days: Vec<Day>,
     pub flights: Vec<Row>,
     pub hotel: Option<Row>,
@@ -280,6 +450,7 @@ pub struct Plan {
     /// 同行方案 alternatives (unconfirmed), keyed stops for the companion map.
     /// Empty → the companion section renders from the note fallback only.
     pub companion_options: Vec<CompanionOption>,
+    pub documents: Vec<PlanDocument>,
     /// Clothing-advice bands from the GLOBAL `clothing_tips` reference table, in
     /// sort_order. Filled by the router; empty → the day cards show no tips.
     pub clothing_tips: Vec<ClothingTip>,
@@ -289,6 +460,8 @@ pub struct Plan {
 /// `travel set-clothing-tip`). Evaluated by `render::day::clothing_tip`.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ClothingTip {
+    /// Band key; joins the band's `clothing_tip_items` rows.
+    pub tip_id: String,
     /// temp_low_max | temp_high_max | temp_else | swing_min | rain_min
     pub kind: String,
     /// NULL only for `temp_else`.
@@ -296,16 +469,40 @@ pub struct ClothingTip {
     /// Templates; `{lo}` / `{hi}` are the rounded low/high temps.
     pub text_zh: String,
     pub text_en: String,
+    /// Clothing items the band recommends packing (`clothing_tip_items`, in
+    /// sort_order) — counted by the weather overview's packing summary.
+    pub items: Vec<ClothingItem>,
 }
 
-/// `clothing_tips` rows (already in sort_order) → bands.
-pub fn clothing_tips(rows: &[Row]) -> Vec<ClothingTip> {
+/// One clothing item to pack (`clothing_tip_items` row) — content, zh/en.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ClothingItem {
+    pub zh: String,
+    pub en: String,
+}
+
+/// `clothing_tips` rows (already in sort_order) + `clothing_tip_items` rows
+/// (ordered by tip_id, sort_order) → bands, each with its items joined by tip_id.
+pub fn clothing_tips(rows: &[Row], item_rows: &[Row]) -> Vec<ClothingTip> {
     rows.iter()
-        .map(|r| ClothingTip {
-            kind: s(r, "kind"),
-            threshold: f(r, "threshold"),
-            text_zh: s(r, "text_zh"),
-            text_en: s(r, "text_en"),
+        .map(|r| {
+            let tip_id = s(r, "tip_id");
+            let items = item_rows
+                .iter()
+                .filter(|it| s(it, "tip_id") == tip_id)
+                .map(|it| ClothingItem {
+                    zh: s(it, "item_zh"),
+                    en: s(it, "item_en"),
+                })
+                .collect();
+            ClothingTip {
+                kind: s(r, "kind"),
+                threshold: f(r, "threshold"),
+                text_zh: s(r, "text_zh"),
+                text_en: s(r, "text_en"),
+                items,
+                tip_id,
+            }
         })
         .collect()
 }
@@ -346,6 +543,9 @@ pub struct FitOffer {
     /// Room size for the card's 面積 row. Empty hides the row.
     pub room_zh: String,
     pub room_en: String,
+    /// `plan_fit_offers.booked` — this FIT is the one actually booked
+    /// (`set-fit-offer --booked`), for a plan booked with no offer selection.
+    pub booked: bool,
 }
 
 /// One booked domestic stay row (bookings_current + its payload halves).
@@ -487,6 +687,7 @@ pub fn assemble(
             note_en: s(o, "fit_note_en"),
             room_zh: s(o, "fit_room_zh"),
             room_en: s(o, "fit_room_en"),
+            booked: i(o, "fit_booked") == 1,
         })
         .collect();
     if let Some(note) = offer_rows.iter().find(|o| {
@@ -580,6 +781,7 @@ pub fn assemble(
                 longitude: f(r, "longitude"),
                 price_source: s(r, "price_source"),
                 price_checked_at: s(r, "price_checked_at"),
+                price_basis: s(r, "price_basis"),
                 source: s(r, "source"),
             }
         })
@@ -612,6 +814,9 @@ pub fn assemble(
                 notes: s(r, "notes"),
                 start_time: s(r, "start_time"),
                 source: s(r, "source"),
+                record_status: s(r, "record_status"),
+                record_note: s(r, "record_note"),
+                sort_order: i(r, "sort_order"),
             })
             .collect();
         all_days.push(Day {
@@ -621,6 +826,11 @@ pub fn assemble(
             theme: s(d, "theme"),
             theme_zh: s(d, "theme_zh"),
             weather_label: s(d, "weather_label"),
+            weather_code: opt_i(d, "weather_code"),
+            weather_source_id: s(d, "weather_source_id"),
+            weather_sourced_at: s(d, "weather_sourced_at"),
+            weather_updated: String::new(),
+            weather_provider: None,
             temp_low_c: f(d, "temp_low_c"),
             temp_high_c: f(d, "temp_high_c"),
             precipitation_pct: f(d, "precipitation_pct"),
@@ -630,6 +840,7 @@ pub fn assemble(
             variant_label: s(d, "variant_label"),
             variant_label_zh: s(d, "variant_label_zh"),
             variants: Vec::new(),
+            session_weather: Vec::new(),
             sessions,
             route_segments,
             landmarks: landmark_rows
@@ -663,7 +874,10 @@ fn merge_session_meta(sessions: &mut [Session], session_rows: &[Row], day_number
             .find(|r| i(r, "day_number") == day_number && s(r, "session_type") == sess.session_type)
         {
             sess.focus_zh = s(r, "focus_zh");
+            sess.record_summary_zh = s(r, "record_summary_zh");
             sess.transit_zh = s(r, "transit_notes_zh");
+            sess.time_start = s(r, "time_range_start").trim().to_string();
+            sess.time_end = s(r, "time_range_end").trim().to_string();
         }
     }
 }
@@ -686,8 +900,19 @@ fn attach_stops(sessions: &mut [Session], acts: &[Row], poi_rows: &[Row]) {
                 let nt = norm_title(&title);
                 poi_rows.iter().find(|p| norm_title(&s(p, "title")) == nt)
             };
-            let lat = poi.and_then(|p| p.get("lat")).and_then(json_f64);
-            let lon = poi.and_then(|p| p.get("lon")).and_then(json_f64);
+            // Coordinate priority: the activity's OWN pin (activities.lat/lon,
+            // written by the CLI) > the linked POI's > none. Both halves or neither.
+            let own = match (a.get("lat").and_then(json_f64), a.get("lon").and_then(json_f64)) {
+                (Some(la), Some(lo)) => Some((la, lo)),
+                _ => None,
+            };
+            let (lat, lon) = match own {
+                Some((la, lo)) => (Some(la), Some(lo)),
+                None => (
+                    poi.and_then(|p| p.get("lat")).and_then(json_f64),
+                    poi.and_then(|p| p.get("lon")).and_then(json_f64),
+                ),
+            };
             let maps_link = match (lat, lon) {
                 // Clean coord link — always correct, leave untouched.
                 (Some(la), Some(lo)) => format!("https://www.google.com/maps?q={la},{lo}"),
@@ -920,6 +1145,25 @@ mod tests {
     }
 
     #[test]
+    fn plan_documents_decodes_sha256() {
+        let documents = plan_documents(
+            &[row(&[
+                ("doc_key", json!("flight")),
+                ("kind", json!("flight_eticket")),
+                ("label", json!("Flight e-ticket")),
+                ("label_zh", json!("電子機票")),
+                ("sort_order", json!(0)),
+                ("r2_key", json!("p-1/doc-flight.pdf")),
+                ("sha256", json!("0123456789abcdef0123456789abcdef")),
+            ])],
+            &[],
+        );
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].sha256, "0123456789abcdef0123456789abcdef");
+        assert_eq!(documents[0].r2_key, "p-1/doc-flight.pdf");
+    }
+
+    #[test]
     fn noon_meal_is_not_dropped() {
         let acts = vec![row(&[
             ("session_type", json!("noon")),
@@ -940,6 +1184,7 @@ mod tests {
             vec![Meal {
                 text: "Lunch: Makishi".to_string(),
                 source: "confirmed".to_string(),
+                ..Default::default()
             }]
         );
     }
@@ -975,6 +1220,53 @@ mod tests {
             "https://www.google.com/maps?q=26.2156,127.6691"
         );
         assert_eq!(m.address, "Naha");
+    }
+
+    #[test]
+    fn build_sessions_fills_notes_and_requested_by() {
+        let acts = vec![row(&[
+            ("session_type", json!("morning")),
+            ("title", json!("Cafe")),
+            ("notes", json!("hours 9-17")),
+            ("requested_by", json!("Ping")),
+        ])];
+        let sessions = build_sessions(&acts, &[]);
+        let a = &sessions[0].activities[0];
+        assert_eq!(a.notes, "hours 9-17");
+        assert_eq!(a.requested_by, "Ping");
+    }
+
+    #[test]
+    fn activity_own_latlon_beats_poi_latlon() {
+        let acts = vec![row(&[
+            ("session_type", json!("morning")),
+            ("title", json!("Naminoue Shrine")),
+            ("lat", json!("26.1000")),
+            ("lon", json!("127.1000")),
+        ])];
+        let pois = vec![row(&[
+            ("title", json!("Naminoue Shrine")),
+            ("lat", json!("26.2156")),
+            ("lon", json!("127.6691")),
+        ])];
+        let mut sessions = build_sessions(&acts, &[]);
+        super::attach_stops(&mut sessions, &acts, &pois);
+        let m = &sessions[0].stops[0];
+        assert_eq!(m.maps_link, "https://www.google.com/maps?q=26.1,127.1");
+        assert_eq!((m.lat, m.lon), (Some(26.1), Some(127.1)));
+    }
+
+    #[test]
+    fn activity_latlon_alone_gives_coord_link_and_half_pin_is_ignored() {
+        let acts = vec![
+            row(&[("session_type", json!("morning")), ("title", json!("Pin Only")), ("lat", json!(25.0)), ("lon", json!(121.5))]),
+            row(&[("session_type", json!("noon")), ("title", json!("Half Pin")), ("lat", json!(25.0)), ("lon", Value::Null)]),
+        ];
+        let mut sessions = build_sessions(&acts, &[]);
+        super::attach_stops(&mut sessions, &acts, &[]);
+        assert_eq!(sessions[0].stops[0].maps_link, "https://www.google.com/maps?q=25,121.5");
+        assert!(sessions[1].stops[0].lat.is_none());
+        assert!(sessions[1].stops[0].maps_link.contains("/maps/search/"));
     }
 
     #[test]
@@ -1303,6 +1595,57 @@ mod tests {
     }
 
     #[test]
+    fn assemble_reads_the_fit_booked_marker() {
+        let fit = |source: &str, booked: &str| {
+            row(&[
+                ("source_id", json!(source)),
+                ("is_selected", json!("0")),
+                ("is_fit", json!("1")),
+                ("fit_booked", json!(booked)),
+            ])
+        };
+        // The selection half carries fit_booked '0'; it never becomes a FitOffer.
+        let selected = row(&[
+            ("source_id", json!("liontravel")),
+            ("is_selected", json!("1")),
+            ("is_fit", json!("0")),
+            ("fit_booked", json!("0")),
+        ]);
+        let offers = vec![selected, fit("liontravel", "1"), fit("lifetour", "0")];
+        let plan = assemble(
+            &[], &[], &[], &[], &[], &[], &[], &[], &[], &[], &[], &[], &offers, &[], &[], &[],
+            &[], &[], &[], &[], &[], &[], &[],
+        );
+        assert_eq!(plan.fit_offers.len(), 2);
+        assert!(plan.fit_offers[0].booked);
+        assert!(!plan.fit_offers[1].booked);
+        assert_eq!(plan.offer.as_ref().map(|o| o.source_id.as_str()), Some("liontravel"));
+    }
+
+    #[test]
+    fn attach_weather_providers_resolves_day_then_session_source() {
+        let provs = vec![row(&[
+            ("provider_id", json!("open_meteo")),
+            ("name_zh", json!("Open-Meteo")),
+            ("name_en", json!("Open-Meteo")),
+            ("attribution_url", json!("https://open-meteo.com/")),
+            ("license", json!("CC BY 4.0")),
+        ])];
+        let sess = vec![row(&[("day_number", json!("2")), ("source", json!("open_meteo"))])];
+        let mut days = vec![
+            Day { day_number: 1, weather_source_id: "open_meteo".into(), ..Default::default() },
+            Day { day_number: 2, ..Default::default() }, // id only via session row
+            Day { day_number: 3, weather_source_id: "unknown_src".into(), ..Default::default() },
+            Day { day_number: 4, ..Default::default() },
+        ];
+        attach_weather_providers(&mut days, &provs, &sess);
+        assert_eq!(days[0].weather_provider.as_ref().unwrap().license, "CC BY 4.0");
+        assert_eq!(days[1].weather_provider.as_ref().unwrap().provider_id, "open_meteo");
+        assert!(days[2].weather_provider.is_none(), "unknown id renders nothing");
+        assert!(days[3].weather_provider.is_none());
+    }
+
+    #[test]
     fn assemble_populates_weather_detail_from_day_row() {
         let plan_rows = vec![row(&[
             ("plan_id", json!("okinawa-2026")),
@@ -1314,6 +1657,7 @@ mod tests {
         let day_rows = vec![row(&[
             ("day_number", json!("2")),
             ("date", json!("2026-06-13")),
+            ("weather_code", json!("63")),
             ("temp_low_c", json!("26.4")),
             ("temp_high_c", json!("30.1")),
             ("precipitation_pct", json!("73")),
@@ -1346,6 +1690,7 @@ mod tests {
             &[],
         );
         let day = plan.days.iter().find(|d| d.day_number == 2).unwrap();
+        assert_eq!(day.weather_code, Some(63));
         assert_eq!(day.temp_low_c, Some(26.4));
         assert_eq!(day.temp_high_c, Some(30.1));
         assert_eq!(day.precipitation_pct, Some(73.0));
@@ -1391,6 +1736,7 @@ mod tests {
             &[],
         );
         let day = plan.days.iter().find(|d| d.day_number == 1).unwrap();
+        assert_eq!(day.weather_code, None);
         assert_eq!(day.temp_low_c, None);
         assert_eq!(day.precipitation_pct, None);
         assert_eq!(day.feels_like_high_c, None);
@@ -1776,5 +2122,54 @@ mod tests {
         assert_eq!(b.images.len(), 1);
         assert_eq!(b.images[0].label, "店內");
         assert!(b.link_url.is_empty());
+    }
+
+    // Clothing items join their band by tip_id and keep the query's sort_order;
+    // a band with no item rows gets none, an orphan item row attaches nowhere.
+    #[test]
+    fn clothing_tips_attach_items_by_tip_id() {
+        let bands = vec![
+            row(&[
+                ("tip_id", json!("cold")),
+                ("kind", json!("temp_low_max")),
+                ("threshold", json!("5.0")),
+                ("text_zh", json!("🧥 冷")),
+                ("text_en", json!("🧥 Cold")),
+            ]),
+            row(&[
+                ("tip_id", json!("hot")),
+                ("kind", json!("temp_else")),
+                ("threshold", Value::Null),
+                ("text_zh", json!("☀️ 熱")),
+                ("text_en", json!("☀️ Hot")),
+            ]),
+        ];
+        let item = |tip: &str, n: i64, zh: &str, en: &str| {
+            row(&[
+                ("tip_id", json!(tip)),
+                ("sort_order", json!(n.to_string())),
+                ("item_zh", json!(zh)),
+                ("item_en", json!(en)),
+            ])
+        };
+        let items = vec![
+            item("cold", 1, "圍巾", "Scarf"),
+            item("cold", 2, "手套", "Gloves"),
+            item("gone", 1, "孤兒", "Orphan"),
+        ];
+        let tips = clothing_tips(&bands, &items);
+        assert_eq!(tips.len(), 2);
+        assert_eq!(tips[0].tip_id, "cold");
+        assert_eq!(tips[0].threshold, Some(5.0));
+        assert_eq!(
+            tips[0].items,
+            vec![
+                ClothingItem { zh: "圍巾".into(), en: "Scarf".into() },
+                ClothingItem { zh: "手套".into(), en: "Gloves".into() },
+            ]
+        );
+        assert_eq!(tips[1].threshold, None);
+        assert!(tips[1].items.is_empty());
+        assert!(clothing_tips(&bands, &[]).iter().all(|t| t.items.is_empty()));
     }
 }

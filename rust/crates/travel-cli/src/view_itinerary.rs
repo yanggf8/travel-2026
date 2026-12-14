@@ -388,6 +388,7 @@ fn render_day(out: &mut String, d: &DayView, view: &PlanView, is_variant: bool) 
     {
         out.push_str(&render_weather_line(w));
     }
+    out.push_str(&render_session_weather_line(&d.session_weather));
 
     // Blank line after the day-header block.
     out.push('\n');
@@ -411,6 +412,65 @@ fn render_day(out: &mut String, d: &DayView, view: &PlanView, is_variant: bool) 
     }
 }
 
+/// `Sessions: Morning Slight rain 2mm / Noon Moderate rain 9mm (max 5mm/h) / ...`
+/// — rain mm only when > 0, max mm/h only when >= 1; empty string without rows.
+fn render_session_weather_line(rows: &[travel_db::repo::day_weather_sessions::SessionWeatherRow]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let name = match r.session.as_str() {
+                "morning" => "Morning",
+                "noon" => "Noon",
+                "afternoon" => "Afternoon",
+                _ => "Evening",
+            };
+            let mut p = format!("{name} {}", crate::weather::wmo_label(r.weather_code));
+            if r.precip_mm > 0.0 {
+                p.push_str(&format!(" {}mm", r.precip_mm));
+            }
+            if r.precip_max_mm_h >= 1.0 {
+                p.push_str(&format!(" (max {}mm/h)", r.precip_max_mm_h));
+            }
+            p
+        })
+        .collect();
+    format!("Sessions: {}\n", parts.join(" / "))
+}
+
+#[cfg(test)]
+mod session_weather_tests {
+    use super::*;
+    use travel_db::repo::day_weather_sessions::SessionWeatherRow;
+
+    fn row(session: &str, code: i64, mm: f64, max: f64) -> SessionWeatherRow {
+        SessionWeatherRow {
+            day_number: 1,
+            session: session.into(),
+            weather_code: code,
+            precip_mm: mm,
+            precip_max_mm_h: max,
+            precip_prob_max: None,
+        }
+    }
+
+    #[test]
+    fn session_line_shows_mm_only_when_rain_and_max_only_from_one() {
+        let line = render_session_weather_line(&[
+            row("morning", 61, 2.0, 0.8),
+            row("noon", 63, 9.0, 5.0),
+            row("evening", 3, 0.0, 0.0),
+        ]);
+        assert_eq!(
+            line,
+            "Sessions: Morning Slight rain 2mm / Noon Moderate rain 9mm (max 5mm/h) / Evening Overcast\n"
+        );
+        assert_eq!(render_session_weather_line(&[]), "");
+    }
+}
+
 fn render_weather_line(w: &plan::DayWeather) -> String {
     // Icon ladder — matches TS lines 105-107:
     //   ❄️ if 71 <= code <= 77
@@ -427,12 +487,8 @@ fn render_weather_line(w: &plan::DayWeather) -> String {
     } else {
         "☀️"
     };
-    // Source date = first 10 chars of sourced_at (YYYY-MM-DD), or empty.
-    let src_date = if w.sourced_at.len() >= 10 {
-        &w.sourced_at[..10]
-    } else {
-        ""
-    };
+    // Fetch time in the destination's timezone (resolved at load; empty if never stamped).
+    let src_date = w.sourced_local.as_str();
     // Rust's f64 Display uses the shortest round-trip representation
     // (1.2 → "1.2", 16.0 → "16", 1.23 → "1.23") — matches JS's
     // `Number.toString()` byte-for-byte, so we can interpolate the
@@ -497,8 +553,24 @@ fn render_activity(a: &plan::ActivityView) -> String {
     if a.booking_status == "pending" && !a.book_by.is_empty() {
         suffix.push_str(&format!(" (book by {})", a.book_by));
     }
-    format!("    {} {}{}\n", icon, a.title, suffix)
+    if !a.requested_by.is_empty() {
+        suffix.push_str(&format!(" {}{}〕", REQUESTED_BY_LABEL, a.requested_by));
+    }
+    let mut out = format!("    {} {}{}\n", icon, a.title, suffix);
+    // Notes (營業時間、停車、補充…) under the title: first line after the arrow, every
+    // further line indented to the same column. Plain text, blank lines skipped.
+    let mut lines = a.notes.lines().map(str::trim).filter(|l| !l.is_empty());
+    if let Some(first) = lines.next() {
+        out.push_str(&format!("      ↳ {first}\n"));
+        for l in lines {
+            out.push_str(&format!("        {l}\n"));
+        }
+    }
+    out
 }
+
+/// Label before the requester's name on an activity line (human-read CLI output).
+const REQUESTED_BY_LABEL: &str = "〔指定：";
 
 fn render_route_segment(seg: &RouteSegment) -> String {
     // Mode icon — matches TS line 171:
@@ -571,5 +643,58 @@ fn capitalize(s: &str) -> String {
     match chars.next() {
         Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod activity_line_tests {
+    use super::*;
+
+    fn act(notes: &str, by: &str) -> plan::ActivityView {
+        plan::ActivityView {
+            title: "川岩咖啡".into(),
+            booking_required: false,
+            booking_status: String::new(),
+            booking_ref: String::new(),
+            is_fixed_time: false,
+            start_time: String::new(),
+            end_time: String::new(),
+            book_by: String::new(),
+            sort_order: 0,
+            notes: notes.into(),
+            requested_by: by.into(),
+        }
+    }
+
+    #[test]
+    fn no_notes_no_requester_is_the_old_single_line() {
+        assert_eq!(render_activity(&act("", "")), "    • 川岩咖啡\n");
+    }
+
+    #[test]
+    fn single_line_note_prints_under_the_title() {
+        assert_eq!(
+            render_activity(&act("週一公休", "")),
+            "    • 川岩咖啡\n      ↳ 週一公休\n"
+        );
+    }
+
+    #[test]
+    fn multi_line_note_continues_indented_and_skips_blank_lines() {
+        assert_eq!(
+            render_activity(&act("營業 10:00-18:00\n\n  停車免費  ", "")),
+            "    • 川岩咖啡\n      ↳ 營業 10:00-18:00\n        停車免費\n"
+        );
+    }
+
+    #[test]
+    fn requester_suffix_follows_booking_suffix_and_precedes_notes() {
+        let mut a = act("備註", "Ping");
+        a.booking_status = "booked".into();
+        a.booking_ref = "R1".into();
+        assert_eq!(
+            render_activity(&a),
+            "    🎫 川岩咖啡 [R1] 〔指定：Ping〕\n      ↳ 備註\n"
+        );
     }
 }

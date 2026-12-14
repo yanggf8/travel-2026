@@ -145,6 +145,43 @@ pub async fn variant_label_rows(
     Ok(out)
 }
 
+/// The earliest MAIN-day date of a plan (`days.date`, variants excluded); None when no main day
+/// has a date. `travel verify-site` pins the dashboard clock (`?at=`) to the day before it, so
+/// its page checks see the page outside the trip window (no 現在・接下來 card, every block open).
+pub async fn first_main_day_date(conn: &Connection, plan_id: &str) -> Result<Option<String>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT MIN(date) FROM days WHERE plan_id = ?1 AND variant_of IS NULL \
+             AND date IS NOT NULL AND date <> ''",
+            libsql::params![plan_id.to_string()],
+        )
+        .await
+        .map_err(|e| format!("days first-date query failed: {e}"))?;
+    match rows.next().await.map_err(|e| format!("days first-date row read failed: {e}"))? {
+        Some(row) => row.get::<Option<String>>(0).map_err(|e| format!("days first-date decode failed: {e}")),
+        None => Ok(None),
+    }
+}
+
+/// Every distinct MAIN-day date of a plan (`days.date`, variants excluded), ascending. Empty when
+/// no main day has a date. `travel verify-site --at` matches its clock date against this set
+/// (not just min/max) to tell whether the pinned page is a during-trip one.
+pub async fn main_day_dates(conn: &Connection, plan_id: &str) -> Result<Vec<String>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT DISTINCT date FROM days WHERE plan_id = ?1 AND variant_of IS NULL \
+             AND date IS NOT NULL AND date <> '' ORDER BY date",
+            libsql::params![plan_id.to_string()],
+        )
+        .await
+        .map_err(|e| format!("days main-dates query failed: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(|e| format!("days main-dates row read failed: {e}"))? {
+        out.push(row.get::<String>(0).map_err(|e| format!("days main-dates decode failed: {e}"))?);
+    }
+    Ok(out)
+}
+
 /// Next free day_number for plan+destination: `MAX(day_number)+1` over trip days AND variants
 /// (1 when the plan has no days yet).
 pub async fn next_day_number(
@@ -410,12 +447,21 @@ pub async fn insert_variant_day(
 }
 
 /// Delete one day row and every child row it owns (activity_tags first, `days` last).
+/// Refuses first when the day holds any trip record — row statuses OR a written
+/// session summary (spec X3; `Day` scope covers both).
 pub async fn delete_day_content(
     conn: &Connection,
     plan_id: &str,
     destination: &str,
     day: i64,
 ) -> Result<(), String> {
+    crate::repo::records::ensure_unrecorded(
+        conn,
+        plan_id,
+        destination,
+        crate::repo::records::RecordScope::Day { day },
+    )
+    .await?;
     conn.execute(
         "DELETE FROM activity_tags WHERE activity_id IN \
             (SELECT id FROM activities WHERE plan_id = ?1 AND destination = ?2 AND day_number = ?3)",
@@ -428,8 +474,10 @@ pub async fn delete_day_content(
         "session_meals",
         "session_activities_zh",
         "timesofday",
+        "day_route_segment_via",
         "day_route_segments",
         "day_landmarks",
+        "day_weather_sessions",
         "days",
     ] {
         conn.execute(
