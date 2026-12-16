@@ -43,7 +43,8 @@ pub fn plan_page_headers(view: &str) -> [(&'static str, String); 2] {
 ///      data-l-kept="…{time}…" data-l-failed="…" data-l-unsupported="…">
 ///   <span class="offline-msg"></span><ul class="offline-failed" hidden></ul>
 ///   <button type="button" class="offline-retry" hidden>重試/Retry</button></div>
-/// <div class="offline-banner" id="offline-banner" hidden data-l-copy="…{time}…" data-l-relogin="…"></div>
+/// <div class="offline-banner" id="offline-banner" hidden data-l-copy="…{time}…" data-l-relogin="…">
+///   <span class="offline-banner-msg"></span><a class="offline-relogin" href="/auth/login" hidden>重新登入</a></div>
 /// ```
 pub fn status_bar(lang: &str) -> String {
     format!(
@@ -52,7 +53,9 @@ pub fn status_bar(lang: &str) -> String {
          data-l-failed=\"{}\" data-l-unsupported=\"{}\">\
          <span class=\"offline-msg\"></span><ul class=\"offline-failed\" hidden></ul>\
          <button type=\"button\" class=\"offline-retry\" hidden>{}</button></div>\
-         <div class=\"offline-banner\" id=\"offline-banner\" hidden data-l-copy=\"{}\" data-l-relogin=\"{}\"></div>",
+         <div class=\"offline-banner\" id=\"offline-banner\" hidden data-l-copy=\"{}\" data-l-relogin=\"{}\">\
+         <span class=\"offline-banner-msg\"></span>\
+         <a class=\"offline-relogin\" href=\"/auth/login\" hidden>{}</a></div>",
         esc(t("offlineSaving", lang)),
         esc(t("offlineSaved", lang)),
         esc(t("offlinePartial", lang)),
@@ -62,6 +65,7 @@ pub fn status_bar(lang: &str) -> String {
         esc(t("offlineRetry", lang)),
         esc(t("offlineCopy", lang)),
         esc(t("offlineRelogin", lang)),
+        esc(t("noteLogin", lang)),
     )
 }
 
@@ -155,6 +159,14 @@ mod tests {
                 "{lang}: {bar}"
             );
             assert!(bar.contains(" data-l-relogin=\""), "{lang}: {bar}");
+            // The sign-in button is served hidden; the script shows it on "cache-relogin".
+            assert!(
+                bar.contains(&format!(
+                    "<a class=\"offline-relogin\" href=\"/auth/login\" hidden>{}</a>",
+                    esc(t("noteLogin", lang))
+                )),
+                "{lang}: {bar}"
+            );
             // Templates stay placeholders — the inline script (Task 4) fills them.
             let saved = attr_value(&bar, "data-l-saved");
             assert!(saved.contains("{maps}") && saved.contains("{pdfs}"), "{lang}: {saved}");

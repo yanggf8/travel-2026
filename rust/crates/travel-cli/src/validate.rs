@@ -3341,6 +3341,24 @@ pub(crate) async fn collect_publish_issues(
                 });
             }
         }
+        for (place, text) in itinerary_texts(conn, plan_id, &destination).await? {
+            if let Some(marker) = pending_marker(&text) {
+                issues.push(PublishIssue {
+                    category: "pending-text".to_string(),
+                    severity: PublishSeverity::Warn,
+                    message: format!("{place} still says 「{marker}」: {}", snippet(&text, marker)),
+                });
+            }
+        }
+        for (day, from) in missing_outbound(&route_days(conn, plan_id, &destination).await?) {
+            issues.push(PublishIssue {
+                category: "one-way-route".to_string(),
+                severity: PublishSeverity::Info,
+                message: format!(
+                    "day {day} route starts at \"{from}\", which no other day's route touches — is the outbound leg missing? (set-route-segments-bulk {day})"
+                ),
+            });
+        }
     }
 
     Ok(issues)
@@ -4053,6 +4071,174 @@ async fn query_day_numbers(
         out.push(row.get(0).unwrap_or(0));
     }
     Ok(out)
+}
+
+/// Leftover work markers in itinerary text. Deliberately not 「待確認」/「待訂」:
+/// those describe a real open booking, not unfinished research.
+fn pending_marker(text: &str) -> Option<&'static str> {
+    const MARKERS: &[&str] = &["待查證", "待補", "查無達標", "TODO", "TBD"];
+    MARKERS.iter().copied().find(|m| text.contains(m))
+}
+
+/// Up to 12 characters either side of the marker, on one line.
+fn snippet(text: &str, marker: &str) -> String {
+    let chars: Vec<char> = text.replace('\n', " ").chars().collect();
+    let joined: String = chars.iter().collect();
+    let at = joined.find(marker).map_or(0, |b| joined[..b].chars().count());
+    let (from, to) = (at.saturating_sub(12), (at + marker.chars().count() + 12).min(chars.len()));
+    let mid: String = chars[from..to].iter().collect();
+    format!("{}{mid}{}", if from > 0 { "…" } else { "" }, if to < chars.len() { "…" } else { "" })
+}
+
+/// Every free-text field the plan page shows, as (where, text).
+async fn itinerary_texts(
+    conn: &libsql::Connection,
+    plan_id: &str,
+    destination: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let sql = "SELECT day_number, session_type, 'activity' AS kind, title || ' ' || COALESCE(notes,'') AS txt FROM activities WHERE plan_id=?1 AND destination=?2
+      UNION ALL SELECT day_number, session_type, 'meal', meal FROM session_meals WHERE plan_id=?1 AND destination=?2
+      UNION ALL SELECT day_number, session_type, 'session', COALESCE(focus_zh,'') || ' ' || COALESCE(transit_notes_zh,'') FROM timesofday WHERE plan_id=?1 AND destination=?2
+      UNION ALL SELECT day_number, '', 'theme', COALESCE(theme_zh,'') || ' ' || COALESCE(theme,'') FROM days WHERE plan_id=?1 AND destination=?2
+      UNION ALL SELECT day_number, '', 'route', COALESCE(notes,'') FROM day_route_segments WHERE plan_id=?1 AND destination=?2
+      ORDER BY 1, 2, 3";
+    let mut rows = conn
+        .query(sql, params![plan_id.to_string(), destination.to_string()])
+        .await
+        .map_err(|e| format!("itinerary text query failed: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next().await.map_err(|e| format!("itinerary text read failed: {e}"))? {
+        let g = |e: libsql::Error| format!("itinerary text decode failed: {e}");
+        let day: i64 = r.get(0).map_err(g)?;
+        let session: String = r.get(1).map_err(g)?;
+        let kind: String = r.get(2).map_err(g)?;
+        let text: Option<String> = r.get(3).map_err(g)?;
+        let place = if session.is_empty() {
+            format!("day {day} {kind}")
+        } else {
+            format!("day {day} {session} {kind}")
+        };
+        out.push((place, text.unwrap_or_default()));
+    }
+    Ok(out)
+}
+
+/// One day's route endpoints in order (`from, to, from, to, …`).
+struct RouteDay {
+    day: i64,
+    /// The trip day this belongs to: `variant_of` for a variant, else `day`.
+    trip_day: i64,
+    day_type: String,
+    stops: Vec<String>,
+}
+
+async fn route_days(
+    conn: &libsql::Connection,
+    plan_id: &str,
+    destination: &str,
+) -> Result<Vec<RouteDay>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT d.day_number, COALESCE(d.variant_of, d.day_number), COALESCE(d.day_type,''), \
+                    s.from_place, s.to_place \
+             FROM days d JOIN day_route_segments s ON s.plan_id = d.plan_id \
+                  AND s.destination = d.destination AND s.day_number = d.day_number \
+             WHERE d.plan_id = ?1 AND d.destination = ?2 ORDER BY d.day_number, s.sort_order",
+            params![plan_id.to_string(), destination.to_string()],
+        )
+        .await
+        .map_err(|e| format!("route days query failed: {e}"))?;
+    let mut out: Vec<RouteDay> = Vec::new();
+    while let Some(r) = rows.next().await.map_err(|e| format!("route days read failed: {e}"))? {
+        let g = |e: libsql::Error| format!("route days decode failed: {e}");
+        let day: i64 = r.get(0).map_err(g)?;
+        if out.last().is_none_or(|d| d.day != day) {
+            out.push(RouteDay {
+                day,
+                trip_day: r.get(1).map_err(g)?,
+                day_type: r.get(2).map_err(g)?,
+                stops: Vec::new(),
+            });
+        }
+        let last = out.last_mut().expect("pushed above");
+        for i in [3, 4] {
+            last.stops.push(r.get::<Option<String>>(i).map_err(g)?.unwrap_or_default());
+        }
+    }
+    Ok(out)
+}
+
+/// Full days whose first leg starts somewhere no OTHER trip day's route touches:
+/// the traveller wakes up near a stop the trip already knows, so a start only
+/// this day mentions (Dazaifu → Hakata alone) usually means the way out was
+/// never entered. Needs another routed day to compare with.
+fn missing_outbound(days: &[RouteDay]) -> Vec<(i64, String)> {
+    days.iter()
+        .filter(|d| d.day_type != "arrival" && d.day_type != "departure")
+        .filter_map(|d| {
+            let first = d.stops.first().filter(|s| !s.trim().is_empty())?;
+            let mut others = days.iter().filter(|o| o.trip_day != d.trip_day).peekable();
+            others.peek()?;
+            let known = others.any(|o| o.stops.iter().any(|s| s.trim().eq_ignore_ascii_case(first.trim())));
+            (!known).then(|| (d.day, first.clone()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod publish_lint_tests {
+    use super::*;
+
+    fn rd(day: i64, trip_day: i64, day_type: &str, stops: &[&str]) -> RouteDay {
+        RouteDay { day, trip_day, day_type: day_type.into(), stops: stops.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn pending_marker_finds_leftovers_not_open_bookings() {
+        assert_eq!(pending_marker("晚餐主選＋備選待查證後填入"), Some("待查證"));
+        assert_eq!(pending_marker("備選：查無達標備選"), Some("查無達標"));
+        assert_eq!(pending_marker("FIT回程時間待確認"), None);
+        assert_eq!(pending_marker("候選班機，待訂"), None);
+    }
+
+    #[test]
+    fn snippet_is_char_safe_and_bounded() {
+        assert_eq!(snippet("待查證", "待查證"), "待查證");
+        let s = snippet(&format!("{}待查證{}", "前".repeat(30), "後".repeat(30)), "待查證");
+        assert_eq!(s, format!("…{}待查證{}…", "前".repeat(12), "後".repeat(12)));
+    }
+
+    #[test]
+    fn missing_outbound_flags_return_only_days() {
+        // fukuoka-cny-2027-fit as first written.
+        let days = [
+            rd(1, 1, "arrival", &["Fukuoka-Airport", "Hakata"]),
+            rd(2, 2, "full", &["Dazaifu", "Hakata"]),
+            rd(3, 3, "full", &["Mojiko", "Hakata"]),
+            rd(5, 5, "departure", &["Hakata", "Fukuoka-Airport"]),
+        ];
+        let got: Vec<i64> = missing_outbound(&days).into_iter().map(|x| x.0).collect();
+        assert_eq!(got, [2, 3]);
+    }
+
+    #[test]
+    fn missing_outbound_accepts_round_trips_and_hotel_moves() {
+        let ok = [
+            rd(1, 1, "arrival", &["Airport", "Hakata"]),
+            rd(2, 2, "full", &["hakata", "Dazaifu", "Dazaifu", "Yakuin"]),
+            // New hotel: yesterday ended there.
+            rd(3, 3, "full", &["Yakuin", "Mojiko"]),
+        ];
+        assert!(missing_outbound(&ok).is_empty());
+        // Nothing to compare with; a variant of the same trip day is not evidence.
+        assert!(missing_outbound(&[rd(2, 2, "full", &["Dazaifu", "Hakata"])]).is_empty());
+        let variant = [
+            rd(1, 1, "arrival", &["Airport", "Hakata"]),
+            rd(2, 2, "full", &["Dazaifu", "Hakata"]),
+            rd(6, 2, "full", &["Dazaifu", "Hakata"]),
+        ];
+        assert_eq!(missing_outbound(&variant).len(), 2);
+    }
 }
 
 struct ContentDepthRow {

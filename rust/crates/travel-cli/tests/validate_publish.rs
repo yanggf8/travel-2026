@@ -572,3 +572,54 @@ fn past_plan_skips_content_depth_signal() {
         "past plan must skip content-depth signals, got:\n{stdout}"
     );
 }
+
+/// Leftover research markers WARN, a return-only day is an INFO hint; neither blocks.
+#[test]
+fn pending_text_and_missing_outbound_are_reported_without_blocking() {
+    let _lock = PUBLISH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let tag = nanos();
+    let plan_id = format!("test-pub-pend-{tag}");
+    let dest = format!("pubpend_{tag}");
+    let _g = Guard::new({
+        let (plan_id, dest) = (plan_id.clone(), dest.clone());
+        move || {
+            teardown_plan(&plan_id, &dest);
+            teardown_destination(&dest);
+        }
+    });
+
+    if db_exec("SELECT 1").is_none() {
+        return;
+    }
+
+    seed_plan(&plan_id, &dest, 0);
+    seed_destination(&dest);
+    seed_anchor(&plan_id, &dest, "2026-09-01", "2026-09-03", 3);
+
+    db_exec(&format!(
+        "INSERT INTO days (plan_id, destination, day_number, date, day_type, theme, theme_zh) \
+           VALUES ('{plan_id}', '{dest}', 1, '2026-09-01', 'arrival', 'Arrival', '抵達日'), \
+                  ('{plan_id}', '{dest}', 2, '2026-09-02', 'full', 'Explore', '探索'), \
+                  ('{plan_id}', '{dest}', 3, '2026-09-03', 'departure', 'Departure', '離開'); \
+         INSERT INTO timesofday (plan_id, destination, day_number, session_type, focus, focus_zh) \
+           VALUES ('{plan_id}', '{dest}', 2, 'evening', 'Dinner', '晚餐'); \
+         INSERT INTO activities \
+           (id, plan_id, destination, day_number, session_type, sort_order, title, notes) \
+           VALUES ('{plan_id}-act1', '{plan_id}', '{dest}', 2, 'evening', 0, 'Dinner walk', '主選待查證後填入'), \
+                  ('{plan_id}-act2', '{plan_id}', '{dest}', 2, 'evening', 1, 'Flight home', '時間待確認'); \
+         INSERT INTO day_route_segments \
+           (plan_id, destination, day_number, sort_order, from_place, to_place, mode) \
+           VALUES ('{plan_id}', '{dest}', 1, 0, 'Zz Airport', 'Zz Base', 'transit'), \
+                  ('{plan_id}', '{dest}', 2, 0, 'Zz Far Town', 'Zz Base', 'transit'), \
+                  ('{plan_id}', '{dest}', 3, 0, 'Zz Base', 'Zz Airport', 'transit');"
+    ))
+    .expect("seed pending-text plan");
+
+    let (ok, stdout, stderr) = run_publish(&plan_id, &dest);
+    assert!(ok, "hints must not block; stderr={stderr}; stdout={stdout}");
+    assert_eq!(stdout.matches("[pending-text]").count(), 1, "only 待查證, not 待確認: {stdout}");
+    assert!(stdout.contains("day 2 evening activity still says 「待查證」"), "{stdout}");
+    assert_eq!(stdout.matches("[one-way-route]").count(), 1, "full days only: {stdout}");
+    assert!(stdout.contains("day 2 route starts at \"Zz Far Town\""), "{stdout}");
+}

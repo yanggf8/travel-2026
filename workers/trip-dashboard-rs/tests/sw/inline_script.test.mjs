@@ -107,6 +107,17 @@ test('cache_relogin_page_uses_relogin_copy', async () => {
   assert.equal(env.sw.messages.length, 0);
   assert.equal(page.banner.hidden, false);
   assert.equal(page.banner.textContent, '離線副本 · 需要重新登入才能更新');
+  // The banner offers the way out: sign in, then land back on this very page.
+  const link = page.banner.querySelector('.offline-relogin');
+  assert.equal(link.hidden, false, 'sign-in link revealed');
+  const u = new URL(URL_NET);
+  assert.equal(link.getAttribute('href'), '/auth/login?next=' + encodeURIComponent(u.pathname + u.search));
+});
+
+test('plain_cache_page_keeps_relogin_link_hidden', async () => {
+  const page = buildPage({ served: 'cache', renderedAt: String(RENDERED_AT) });
+  await makeEnv({ page, url: URL_NET }).run();
+  assert.equal(page.banner.querySelector('.offline-relogin').hidden, true, 'no signal: signing in cannot help');
 });
 
 test('at_pinned_page_sends_no_save', async () => {

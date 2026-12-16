@@ -16,6 +16,41 @@ use libsql::params;
 const SOURCE_URL: &str = "repo:src/skills/travel-shared/references/destinations/*.json#v1.0.0";
 const CONFIDENCE: &str = "curated";
 
+/// Re-seeding must not erase what was researched since: a column the seed leaves
+/// NULL keeps the stored value (coordinates from `set-poi-coords`, hours, address,
+/// booking link). lat/lon move as a pair, and stored coordinates keep the
+/// source/confidence that document them.
+const POI_UPSERT_SQL: &str = "INSERT INTO destination_pois \
+    (slug, poi_id, title, area, nearest_station, duration_min, booking_required, booking_url, cost_estimate, \
+     notes, hours, address, source_url, fetched_at, confidence, lat, lon) \
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
+    ON CONFLICT(slug, poi_id) DO UPDATE SET \
+      title = excluded.title, area = excluded.area, nearest_station = excluded.nearest_station, \
+      duration_min = excluded.duration_min, booking_required = excluded.booking_required, \
+      cost_estimate = excluded.cost_estimate, \
+      booking_url = COALESCE(excluded.booking_url, destination_pois.booking_url), \
+      notes = COALESCE(excluded.notes, destination_pois.notes), \
+      hours = COALESCE(excluded.hours, destination_pois.hours), \
+      address = COALESCE(excluded.address, destination_pois.address), \
+      source_url = CASE WHEN excluded.lat IS NULL AND destination_pois.lat IS NOT NULL \
+                        THEN destination_pois.source_url ELSE excluded.source_url END, \
+      fetched_at = CASE WHEN excluded.lat IS NULL AND destination_pois.lat IS NOT NULL \
+                        THEN destination_pois.fetched_at ELSE excluded.fetched_at END, \
+      confidence = CASE WHEN excluded.lat IS NULL AND destination_pois.lat IS NOT NULL \
+                        THEN destination_pois.confidence ELSE excluded.confidence END, \
+      lat = CASE WHEN excluded.lat IS NULL THEN destination_pois.lat ELSE excluded.lat END, \
+      lon = CASE WHEN excluded.lat IS NULL THEN destination_pois.lon ELSE excluded.lon END";
+
+/// Same rule for transit: stations the seed does not name are kept.
+const TRANSIT_UPSERT_SQL: &str = "INSERT INTO destination_transit \
+    (slug, pair_key, kind, minutes, line, station_from, station_to, source_url, fetched_at, confidence) \
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+    ON CONFLICT(slug, pair_key) DO UPDATE SET \
+      kind = excluded.kind, minutes = excluded.minutes, line = excluded.line, \
+      station_from = COALESCE(excluded.station_from, destination_transit.station_from), \
+      station_to = COALESCE(excluded.station_to, destination_transit.station_to), \
+      source_url = excluded.source_url, fetched_at = excluded.fetched_at, confidence = excluded.confidence";
+
 // ── data types ───────────────────────────────────────────────────────────────
 
 struct Area {
@@ -776,7 +811,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         // pois
         for p in d.pois {
             conn.execute(
-                "INSERT OR REPLACE INTO destination_pois (slug, poi_id, title, area, nearest_station, duration_min, booking_required, booking_url, cost_estimate, notes, hours, address, source_url, fetched_at, confidence, lat, lon) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                POI_UPSERT_SQL,
                 params![d.slug, p.id, p.title, p.area, p.nearest_station, p.duration_min,
                     p.booking_required as i64, p.booking_url, p.cost_estimate,
                     p.notes, p.hours, p.address, SOURCE_URL, fetched_at.clone(), CONFIDENCE,
@@ -821,7 +856,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         // transit
         for t in d.transit {
             conn.execute(
-                "INSERT OR REPLACE INTO destination_transit (slug, pair_key, kind, minutes, line, station_from, station_to, source_url, fetched_at, confidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                TRANSIT_UPSERT_SQL,
                 params![d.slug, t.pair_key, t.kind, t.minutes, t.line, t.station_from, t.station_to,
                     SOURCE_URL, fetched_at.clone(), CONFIDENCE],
             ).await.map_err(|e| format!("destination_transit insert failed for {}/{}: {e}", d.slug, t.pair_key))?;
@@ -845,4 +880,74 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     println!("Seeded: {n_areas} areas, {n_pois} pois, {n_clusters} clusters, {n_transit} transit, {n_tips} tips across {} destinations.", dests.len());
     eprintln!("  ({n_stmts} statements executed)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn mem() -> libsql::Connection {
+        let c = libsql::Builder::new_local(":memory:").build().await.unwrap().connect().unwrap();
+        c.execute_batch(
+            "CREATE TABLE destination_pois (slug TEXT, poi_id TEXT, title TEXT, area TEXT, nearest_station TEXT, \
+               duration_min INTEGER, booking_required INTEGER, booking_url TEXT, cost_estimate INTEGER, notes TEXT, \
+               hours TEXT, address TEXT, source_url TEXT, fetched_at TEXT, confidence TEXT, lat REAL, lon REAL, \
+               PRIMARY KEY (slug, poi_id)); \
+             CREATE TABLE destination_transit (slug TEXT, pair_key TEXT, kind TEXT, minutes INTEGER, line TEXT, \
+               station_from TEXT, station_to TEXT, source_url TEXT, fetched_at TEXT, confidence TEXT, \
+               PRIMARY KEY (slug, pair_key));",
+        )
+        .await
+        .unwrap();
+        c
+    }
+
+    async fn seed_poi(c: &libsql::Connection, station: &str, coords: Option<(f64, f64)>) {
+        c.execute(
+            POI_UPSERT_SQL,
+            params!["d", "p", "T", "a", station, 60i64, 0i64, None::<String>, 0i64, "n", None::<String>,
+                None::<String>, "seed", "t1", "curated", coords.map(|x| x.0), coords.map(|x| x.1)],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn one(c: &libsql::Connection, sql: &str) -> Option<String> {
+        c.query(sql, ()).await.unwrap().next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    const POI: &str = "SELECT nearest_station||'|'||COALESCE(hours,'-')||'|'||source_url||'|'||confidence\
+                       ||'|'||COALESCE(lat,'-')||'|'||COALESCE(lon,'-') FROM destination_pois";
+
+    #[tokio::test]
+    async fn reseed_keeps_researched_poi_values_the_seed_leaves_null() {
+        let c = mem().await;
+        seed_poi(&c, "Old", None).await;
+        assert_eq!(one(&c, POI).await.unwrap(), "Old|-|seed|curated|-|-");
+        c.execute("UPDATE destination_pois SET lat=33.5, lon=130.5, source_url='osm', confidence='verified', hours='9-17'", ())
+            .await
+            .unwrap();
+        // Seed corrections still land; researched values stay.
+        seed_poi(&c, "New", None).await;
+        assert_eq!(one(&c, POI).await.unwrap(), "New|9-17|osm|verified|33.5|130.5");
+        // A seed that does carry coordinates wins, with its own source.
+        seed_poi(&c, "New", Some((34.25, 131.25))).await;
+        assert_eq!(one(&c, POI).await.unwrap(), "New|9-17|seed|curated|34.25|131.25");
+    }
+
+    #[tokio::test]
+    async fn reseed_transit_updates_minutes_and_keeps_stations() {
+        let c = mem().await;
+        c.execute("INSERT INTO destination_transit VALUES ('d','a_to_b','rail',30,'L','A','B','x','t0','reviewed')", ())
+            .await
+            .unwrap();
+        c.execute(
+            TRANSIT_UPSERT_SQL,
+            params!["d", "a_to_b", "bus", 45i64, "M", None::<String>, None::<String>, "seed", "t1", "curated"],
+        )
+        .await
+        .unwrap();
+        let got = one(&c, "SELECT minutes||'|'||line||'|'||station_from||'|'||station_to FROM destination_transit").await;
+        assert_eq!(got.unwrap(), "45|M|A|B");
+    }
 }

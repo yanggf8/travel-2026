@@ -67,6 +67,10 @@ fn db_seed_destination_refs_populates_areas() {
         return;
     }
 
+    // Researched coordinates must survive a re-seed (the seed leaves most NULL).
+    const PINNED: &str = "SELECT COUNT(*) AS n FROM destination_pois WHERE lat IS NOT NULL AND lon IS NOT NULL";
+    let pinned_before = count(PINNED).unwrap_or(0);
+
     let (ok, stdout, stderr) = run(&["db", "seed", "destination-refs"]);
     assert!(
         ok,
@@ -80,5 +84,10 @@ fn db_seed_destination_refs_populates_areas() {
     assert!(
         count("SELECT COUNT(*) AS n FROM destination_pois").unwrap_or(0) > 0,
         "destination_pois must be populated after `db seed destination-refs`"
+    );
+    let pinned_after = count(PINNED).unwrap_or(0);
+    assert!(
+        pinned_after >= pinned_before,
+        "re-seeding erased POI coordinates: {pinned_before} -> {pinned_after}"
     );
 }

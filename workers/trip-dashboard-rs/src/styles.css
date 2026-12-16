@@ -1620,11 +1620,11 @@ details[data-block] > summary > h2 { min-width: 0; overflow-wrap: anywhere; }
 .offline-banner { color: var(--text-dim); }
 /* [hidden] wins over any display above — a no-JS page never shows these. */
 .offline-status[hidden], .offline-banner[hidden],
-.offline-failed[hidden], .offline-retry[hidden] { display: none; }
+.offline-failed[hidden], .offline-retry[hidden], .offline-relogin[hidden] { display: none; }
 .offline-msg { color: var(--text); }
 .offline-failed { margin: 6px 0 0; padding-left: 20px; }
 .offline-failed li { margin: 2px 0; }
-.offline-retry {
+.offline-retry, .offline-relogin {
   font: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -1636,7 +1636,9 @@ details[data-block] > summary > h2 { min-width: 0; overflow-wrap: anywhere; }
   cursor: pointer;
   margin-top: 8px;
 }
-.offline-retry:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.offline-retry:focus-visible, .offline-relogin:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Sign-in button: a full-size tap target (the banner's only way forward). */
+.offline-relogin { display: inline-block; margin: 8px 0 0; padding: 12px 18px; font-size: 14px; text-decoration: none; }
 
 /* ---- 目錄 search (served hidden; the inline script un-hides it) ---- */
 .toc-search { margin: 0 0 10px; }

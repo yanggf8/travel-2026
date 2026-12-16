@@ -425,6 +425,10 @@ export function buildPage({
     'data-l-copy': ZH.copy,
     'data-l-relogin': ZH.relogin,
   });
+  const bannerMsg = new El('span', { class: 'offline-banner-msg' });
+  const relogin = new El('a', { class: 'offline-relogin', href: '/auth/login', hidden: true });
+  banner.appendChild(bannerMsg);
+  banner.appendChild(relogin);
   b.appendChild(status);
   b.appendChild(banner);
 
@@ -612,7 +616,7 @@ export function makeEnv({
     document: page.doc,
     navigator,
     window: { localStorage: page.ls, addEventListener() {} },
-    location: { href: url, search: u.search, hash: u.hash || '' },
+    location: { href: url, pathname: u.pathname, search: u.search, hash: u.hash || '' },
     MessageChannel,
     setTimeout: (fn, ms) => timers.setTimeout(fn, ms),
     clearTimeout: (id) => timers.clearTimeout(id),

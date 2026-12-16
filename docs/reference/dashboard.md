@@ -64,7 +64,7 @@ Browser → Cloudflare Worker (SSR HTML) → Turso HTTP Pipeline API → normali
 
 ### 快取規則
 - **攔截範圍**：只攔同源 GET 的計畫頁導航（`/?plan=`）、`/map/`、`/voucher/`。非 GET、跨來源、`/auth/*`、`/grants/*`、`/diag/*`、`/notes*`、`/n/*`、首頁 `/` 一律不碰。任何帶 `?at=` 的請求 SW 完全略過（不讀、不寫）。
-- **計畫頁 network-first**：200 直接用網路；4 秒逾時或離線 → 退到快取副本（查 `td-index`，不從網址形狀推斷），把 `data-served="net"` 改寫成 `"cache"` 讓橫幅顯示。線上但伺服器回 5xx：有副本回副本，沒有副本透傳原 5xx。沒副本又離線 → `offlineMiss` 備援頁。
+- **計畫頁 network-first**：200 直接用網路；4 秒逾時或離線 → 退到快取副本（查 `td-index`，不從網址形狀推斷），把 `data-served="net"` 改寫成 `"cache"` 讓橫幅顯示。線上但伺服器回 5xx：有副本回副本，沒有副本透傳原 5xx。沒副本又離線 → `offlineMiss` 備援頁。擁有者登入過期（不帶 token 的 403）時顯示的副本，橫幅附「重新登入」按鈕，登入後回到同一頁。
 - **只存「計畫頁 200 ＋ `X-TD-View` ＋ body `data-view` 相符」的回應**；登入頁、403、其他頁不存。
 - **存什麼**：整頁 HTML、頁面引用的 `/map/<plan>/*.png?v=<etag>`、本機 `/voucher/<key>?v=<sha256 前 12 碼>&token=…` 票券 PDF（ZH/EN 兩頁、各 token 共用的地圖以 manifest 引用計數 mark-and-sweep，沒人引用才刪）。**跨來源圖片**（ArcGIS 候選住宿小圖、候選照片）和外部 URL 票券不存，也不在「已存好」的保證內。
 - **票券 `?v=` 版本鍵**：有 `v` 的 `/map/`、`/voucher/` 是 cache-first，已在快取就不重抓；沒有 `v` 的（飯店 `voucher_url` 對不到 `plan_documents.r2_key`）每次 SAVE 重抓覆蓋，讀取時 network-first（4 秒退快取）。所有本機 `/voucher/` 連結由同一個 helper 產生。

@@ -339,6 +339,10 @@ pub(crate) struct DbResolver<'a> {
     /// Stored via waypoints per leg, keyed by the endpoints' `coord_key`s (spec §6.3).
     via_hints: HashMap<(String, String), Vec<(f64, f64)>>,
     misses: Vec<String>,
+    /// Cached Nominatim answers that look like a same-named city block (see
+    /// `chome_mispin`), keyed like `cache`. Loaded only when diagnostics print.
+    chome_hits: HashMap<String, ((f64, f64), String)>,
+    chome_warned: HashSet<String>,
 }
 
 impl<'a> DbResolver<'a> {
@@ -351,19 +355,53 @@ impl<'a> DbResolver<'a> {
             osrm_live: HashMap::new(),
             via_hints: HashMap::new(),
             misses: Vec::new(),
+            chome_hits: match mode {
+                NetMode::Fetch(_) => load_chome_hits(read).await?,
+                NetMode::CacheOnly => HashMap::new(),
+            },
+            chome_warned: HashSet::new(),
         })
+    }
+
+    /// Warn (once per label) when `place` resolved to a same-named city block.
+    fn warn_chome(&mut self, place: &str, coords: (f64, f64), fresh_display: &str) {
+        if !self.diagnostics() {
+            return;
+        }
+        let key = place.trim().to_ascii_lowercase();
+        let display = if chome_mispin(place, fresh_display) {
+            fresh_display.to_string()
+        } else {
+            match self.chome_hits.get(&key) {
+                Some((c, d)) if *c == coords => d.clone(),
+                _ => return,
+            }
+        };
+        if self.chome_warned.insert(key) {
+            eprintln!(
+                "   ⚠ \"{place}\" geocoded to a city block: {display} — probably a same-named \
+                 neighbourhood, not the place meant; if so pin the real one with set-place-geocode"
+            );
+        }
     }
 }
 
 impl MapResolver for DbResolver<'_> {
     async fn geocode(&mut self, place: &str) -> Result<Option<(f64, f64)>, String> {
         match lookup_place_cache(self.read, place, &self.context, &mut self.cache).await? {
-            CacheLookup::Hit(p) => Ok(Some(p.coords)),
+            CacheLookup::Hit(p) => {
+                self.warn_chome(place, p.coords, "");
+                Ok(Some(p.coords))
+            }
             CacheLookup::Unresolvable => Ok(None),
             CacheLookup::Miss => match self.mode {
-                NetMode::Fetch(write) => Ok(fetch_nominatim(write, place, &self.context, &mut self.cache)
-                    .await?
-                    .map(|p| p.coords)),
+                NetMode::Fetch(write) => {
+                    let found = fetch_nominatim(write, place, &self.context, &mut self.cache).await?;
+                    if let Some(p) = &found {
+                        self.warn_chome(place, p.coords, &p.display_name);
+                    }
+                    Ok(found.map(|p| p.coords))
+                }
                 NetMode::CacheOnly => {
                     if !self.misses.iter().any(|m| m == place) {
                         self.misses.push(place.to_string());
@@ -3136,6 +3174,44 @@ pub(crate) async fn load_geocodes(c: &Connection) -> Result<HashMap<String, (f64
     Ok(m)
 }
 
+/// A label that names no city block resolved to one (N丁目): "Kumamoto, Fukuoka,
+/// Japan" → 熊本一丁目 in Kitakyushu, 120 km from Kumamoto. Only 丁目 counts —
+/// plain neighbourhoods (祇園, 浅草) are legitimate stops — and a label that
+/// itself says 丁目/chome or carries a house number asked for a block.
+fn chome_mispin(label: &str, display_name: &str) -> bool {
+    let first = display_name.split(',').next().unwrap_or("");
+    let l = label.to_ascii_lowercase();
+    first.contains("丁目")
+        && !l.contains("丁目")
+        && !l.contains("chome")
+        && !l.chars().any(|c| c.is_ascii_digit())
+}
+
+/// The cached Nominatim rows `chome_mispin` flags. A `set-place-geocode` pin is
+/// provider 'manual', so fixing a stop silences its warning.
+async fn load_chome_hits(c: &Connection) -> Result<HashMap<String, ((f64, f64), String)>, String> {
+    let mut r = c
+        .query(
+            "SELECT raw_place, lat, lon, display_name FROM route_place_geocodes \
+             WHERE provider = 'nominatim' AND lat IS NOT NULL AND lon IS NOT NULL \
+               AND display_name LIKE '%丁目%'",
+            params![],
+        )
+        .await
+        .map_err(err("geocode block query"))?;
+    let mut m = HashMap::new();
+    while let Some(x) = r.next().await.map_err(err("geocode block read"))? {
+        let raw: String = x.get(0).map_err(err("geocode block decode"))?;
+        let lat: f64 = x.get(1).map_err(err("geocode block decode"))?;
+        let lon: f64 = x.get(2).map_err(err("geocode block decode"))?;
+        let display: String = x.get(3).map_err(err("geocode block decode"))?;
+        if chome_mispin(&raw, &display) {
+            m.insert(raw.trim().to_ascii_lowercase(), ((lat, lon), display));
+        }
+    }
+    Ok(m)
+}
+
 async fn resolve_segment_label<R: MapResolver>(
     net: &mut R,
     label: &str,
@@ -4856,6 +4932,38 @@ mod tests {
         assert!(!nominatim_is_area("tourism", "attraction"));
         assert!(!nominatim_is_area("highway", "bus_stop"));
         assert!(!nominatim_is_area("", ""));
+    }
+
+    #[test]
+    fn chome_mispin_flags_same_named_blocks_only() {
+        // The fukuoka-cny-2027-free regression.
+        assert!(chome_mispin("Kumamoto", "熊本一丁目, 城野団地, 小倉北区, 北九州市, 福岡県, 802-0044, 日本"));
+        // 丁目 further down the address is every Japanese landmark.
+        assert!(!chome_mispin("新宿飯店", "新宿飯店, 職安通り, 大久保一丁目, 大久保, 新宿区, 東京都, 日本"));
+        // Plain neighbourhoods are real stops.
+        assert!(!chome_mispin("Asakusa", "浅草, 台東区, 東京都, 111-0032, 日本"));
+        // The label asked for a block (a station name, an address).
+        assert!(!chome_mispin("Shinjuku-sanchome", "新宿三丁目, 新宿, 新宿区, 東京都, 日本"));
+        assert!(!chome_mispin("新宿三丁目", "新宿三丁目, 新宿, 新宿区, 東京都, 日本"));
+        assert!(!chome_mispin("那覇市天久1-2-1", "天久一丁目, 那覇市, 沖縄県, 日本"));
+        assert!(!chome_mispin("Kumamoto", ""));
+    }
+
+    #[tokio::test]
+    async fn load_chome_hits_skips_manual_pins() {
+        let c = libsql::Builder::new_local(":memory:").build().await.unwrap().connect().unwrap();
+        c.execute_batch(
+            "CREATE TABLE route_place_geocodes (raw_place TEXT, lat REAL, lon REAL, display_name TEXT, provider TEXT); \
+             INSERT INTO route_place_geocodes VALUES \
+               ('Kumamoto', 33.868, 130.891, '熊本一丁目, 小倉北区, 北九州市', 'nominatim'), \
+               ('Pinned', 32.79, 130.688, '熊本一丁目, 小倉北区, 北九州市', 'manual'), \
+               ('Asakusa', 35.71, 139.79, '浅草, 台東区, 東京都', 'nominatim');",
+        )
+        .await
+        .unwrap();
+        let m = load_chome_hits(&c).await.unwrap();
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m["kumamoto"].0, (33.868, 130.891));
     }
 
     #[test]

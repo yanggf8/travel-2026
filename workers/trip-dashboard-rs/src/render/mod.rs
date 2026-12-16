@@ -407,7 +407,8 @@ fn page_toc(plan: &Plan, lang: &str, blocks: &TocBlocks) -> String {
 ///    / `img[src]` (alt) — textContent only, never innerHTML; `partial-*`
 ///    and `failed` un-hide the retry button, which re-sends SAVE. A
 ///    cache-served page (`data-served="cache"` / `"cache-relogin"`) sends
-///    nothing and only reveals `#offline-banner`, its `{time}` filled from
+///    nothing and only reveals `#offline-banner` (`cache-relogin` also shows
+///    the sign-in link, returning to this page after login), its `{time}` filled from
 ///    the body's `data-rendered-at` formatted in `data-tz` via
 ///    `Intl.DateTimeFormat` — no zone is ever guessed; no `data-tz` → the
 ///    `{time}`-less copy.
@@ -569,8 +570,11 @@ const BLOCK_MEMORY_SCRIPT: &str = r#"<script>
   if(rt)rt.addEventListener('click',function(){osSend();});
   if(bn&&bd){var sv=bd.getAttribute('data-served');
     if(sv==='cache'||sv==='cache-relogin'){
-      if(sv==='cache-relogin')bn.textContent=bn.getAttribute('data-l-relogin')||'';
-      else{var ra=bd.getAttribute('data-rendered-at');bn.textContent=tdFill(bn,'data-l-copy',ra?+ra:0);}
+      var bm=bn.querySelector('.offline-banner-msg')||bn;
+      if(sv==='cache-relogin'){bm.textContent=bn.getAttribute('data-l-relogin')||'';
+        var rl=bn.querySelector('.offline-relogin');
+        if(rl){rl.setAttribute('href','/auth/login?next='+encodeURIComponent(location.pathname+location.search));rl.hidden=false;}}
+      else{var ra=bd.getAttribute('data-rendered-at');bm.textContent=tdFill(bn,'data-l-copy',ra?+ra:0);}
       bn.hidden=false;}}
   if(os){
     if(!('serviceWorker' in navigator)){osSet('unsupported',os.getAttribute('data-l-unsupported')||'');}

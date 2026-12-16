@@ -302,13 +302,28 @@ pub async fn run(_args: &[String], plan_id: String) -> Result<(), String> {
         std::process::exit(1);
     } else {
         println!();
-        println!("All checked activities are open during planned visit windows.");
+        println!("{}", hours_verdict(total, n_unknown));
         println!("All labels match their activities.");
-        println!("All meals are walk-in or meet the reservation bar (Google 4.8+ & online).");
+        println!("No meal activity is marked reservation-required (text check only — walk-in not verified).");
         println!("All transit/route map links are well-formed.");
     }
 
     Ok(())
+}
+
+/// The closing hours line when no activity failed. An activity without hours data
+/// was NOT checked, so it never counts as open.
+fn hours_verdict(total: usize, unknown: usize) -> String {
+    let verified = total - unknown;
+    if total == 0 {
+        "No activities to check.".to_string()
+    } else if verified == 0 {
+        format!("Opening hours NOT verified: none of the {total} activities has hours data (add `Hours: HH:MM-HH:MM` to its notes).")
+    } else if unknown > 0 {
+        format!("{verified} of {total} activities verified open during planned visit windows; {unknown} NOT verified (no hours data).")
+    } else {
+        format!("All {total} activities are open during planned visit windows.")
+    }
 }
 
 /// Extract keywords from a theme/focus string (split by ・, ·, /, ,)
@@ -642,4 +657,20 @@ fn classify(
         Status::Ok,
         format!("Hours {}-{}", fmt_hhmm(open), fmt_hhmm(close)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hours_verdict_never_calls_unchecked_activities_open() {
+        let none = hours_verdict(15, 15);
+        assert!(none.contains("NOT verified") && none.contains("15"), "{none}");
+        assert!(!none.contains("All"), "{none}");
+        let some = hours_verdict(5, 2);
+        assert!(some.contains("3 of 5") && some.contains("2 NOT verified"), "{some}");
+        assert_eq!(hours_verdict(4, 0), "All 4 activities are open during planned visit windows.");
+        assert_eq!(hours_verdict(0, 0), "No activities to check.");
+    }
 }
