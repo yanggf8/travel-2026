@@ -702,9 +702,7 @@ export function makeEnv({
   };
 }
 
-// The {time} the script should render for a given ms/tz — computed with the
-// same Intl call so the assertion pins "uses data-tz via Intl", never a
-// hardcoded offset.
+// The {time} the script should render for a given ms, as seen on a phone in `tz`.
 export function expectedTime(lang, tz, ms) {
   return new Intl.DateTimeFormat(lang || undefined, {
     timeZone: tz,

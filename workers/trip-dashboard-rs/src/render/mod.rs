@@ -63,7 +63,7 @@ fn page_with_body_attrs(title: &str, body: &str, lang: &str, body_attrs: &str) -
 /// Offline markers (plan Task 2): `data-rendered-at` (UTC epoch ms — the SW's
 /// save timestamp and the banner's "saved {time}"), `data-served="net"` (the
 /// SW rewrites it to "cache"/"cache-relogin" when serving a copy), and
-/// `data-tz` (the destination zone the banner formats the save time in —
+/// `data-tz` (the destination zone that decides which trip day is "today" —
 /// omitted when the destination has none; never a guessed zone).
 /// `data-published-at` (UTC epoch ms, `plans.updated_at`) is the 出版 date;
 /// omitted when unknown, and the page then shows the download date alone.
@@ -417,10 +417,10 @@ fn page_toc(plan: &Plan, lang: &str, blocks: &TocBlocks) -> String {
 ///    and `failed` un-hide the retry button, which re-sends SAVE. A
 ///    cache-served page (`data-served="cache"` / `"cache-relogin"`) sends
 ///    nothing and only reveals `#offline-banner` (`cache-relogin` also shows
-///    the sign-in link, returning to this page after login), its `{time}` filled from
-///    the body's `data-rendered-at` formatted in `data-tz` via
-///    `Intl.DateTimeFormat` — no zone is ever guessed; no `data-tz` → the
-///    `{time}`-less copy.
+///    the sign-in link, returning to this page after login), and ends with the
+///    published and downloaded dates. Those are moments, not trip times, so
+///    `Intl.DateTimeFormat` writes them in the PHONE's own zone: in the
+///    destination's zone a copy saved in Taiwan reads an hour in the future.
 /// 5. **Stale/today handling** (offline plan Task 4): "today" in the
 ///    destination zone comes from the BODY's `data-tz` (falling back to the
 ///    now card's `data-now-tz`; neither → do nothing, never guess), built
@@ -544,8 +544,8 @@ const BLOCK_MEMORY_SCRIPT: &str = r#"<script>
     window.addEventListener('pageshow',function(e){if(e.persisted)remark();});
   }
   var os=d.getElementById('offline-status'),bn=d.getElementById('offline-banner'),rt=os?os.querySelector('.offline-retry'):null;
-  function tdTime(ms){var tz=bd?bd.getAttribute('data-tz'):'';if(!ms||!tz)return '';
-    try{return new Intl.DateTimeFormat(d.documentElement.lang||undefined,{timeZone:tz,hourCycle:'h23',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(new Date(ms));}catch(e){return '';}}
+  function tdTime(ms){if(!ms)return '';
+    try{return new Intl.DateTimeFormat(d.documentElement.lang||undefined,{hourCycle:'h23',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(new Date(ms));}catch(e){return '';}}
   function tdFill(el,attr,ms){var s=el&&el.getAttribute?el.getAttribute(attr):'';s=s||'';return s.indexOf('{time}')<0?s:s.split('{time}').join(tdTime(ms));}
   function tdDates(){if(!bn||!bd)return '';var o='',p=[['data-l-pub','data-published-at'],['data-l-dl','data-rendered-at']],i,ms;
     for(i=0;i<p.length;i++){ms=+(bd.getAttribute(p[i][1])||0);if(tdTime(ms))o+=' · '+tdFill(bn,p[i][0],ms);}return o;}
@@ -1552,11 +1552,11 @@ mod tests {
     }
 
     /// Task 4: the banner's {time} comes from the body's `data-rendered-at`
-    /// formatted in `data-tz` via `Intl.DateTimeFormat` — never a hardcoded
-    /// offset (the existing no-guess rule, applied to the offline banner).
+    /// formatted in the phone's own zone via `Intl.DateTimeFormat` — never a
+    /// hardcoded offset, and never the destination's zone.
     #[test]
-    fn script_banner_uses_rendered_at_and_tz_no_guess() {
-        for hook in ["data-rendered-at", "data-tz", "Intl.DateTimeFormat"] {
+    fn script_banner_uses_rendered_at_in_phone_zone() {
+        for hook in ["data-rendered-at", "{hourCycle:'h23',month:'numeric'"] {
             assert!(BLOCK_MEMORY_SCRIPT.contains(hook), "{hook}");
         }
         for bad in ["324e5", "+08", "+09"] {

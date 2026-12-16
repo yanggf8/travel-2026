@@ -29,6 +29,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildPage, makeEnv, expectedTime, SAVE_TIMEOUT_MS, scriptSource } from './inline_dom.mjs';
 
+// The phone is in Taiwan while the trip pages are in Asia/Tokyo.
+const PHONE_TZ = 'Asia/Taipei';
+process.env.TZ = PHONE_TZ;
+
 const URL_NET = 'https://td.test/?plan=p1&lang=zh&token=t0';
 const ANCHOR_URL = 'https://td.test/voucher/p1/hotel.pdf?v=0123456789ab&token=t0';
 const RENDERED_AT = Date.UTC(2026, 10, 17, 20, 5); // 2026-11-18 05:05 in Tokyo
@@ -83,21 +87,23 @@ test('cache_served_page_sends_no_save_and_shows_banner', async () => {
   assert.equal(page.status.getAttribute('data-state'), '', 'status untouched');
   assert.equal(page.status.hidden, true, 'status bar stays hidden');
   assert.equal(page.banner.hidden, false, 'banner revealed');
-  // {time} = data-rendered-at formatted in data-tz — never a guessed zone.
+  // {time} = data-rendered-at in the phone's own zone.
   assert.equal(
     page.banner.textContent,
-    '離線副本 · 可能不是最新 · 下載 ' + expectedTime('zh-Hant', 'Asia/Tokyo', RENDERED_AT)
+    '離線副本 · 可能不是最新 · 下載 ' + expectedTime('zh-Hant', PHONE_TZ, RENDERED_AT)
   );
 });
 
-test('cache_page_without_tz_strips_time_no_guess', async () => {
+test('cache_page_without_destination_tz_still_dates_in_phone_zone', async () => {
   const page = buildPage({ served: 'cache', renderedAt: String(RENDERED_AT), tz: null });
   const env = makeEnv({ page, url: URL_NET });
   await env.run();
   assert.equal(env.sw.messages.length, 0);
   assert.equal(page.banner.hidden, false);
-  // No data-tz → no dates at all; the zone is never guessed.
-  assert.equal(page.banner.textContent, '離線副本 · 可能不是最新');
+  assert.equal(
+    page.banner.textContent,
+    '離線副本 · 可能不是最新 · 下載 ' + expectedTime('zh-Hant', PHONE_TZ, RENDERED_AT)
+  );
 });
 
 test('cache_relogin_page_uses_relogin_copy', async () => {
@@ -108,7 +114,7 @@ test('cache_relogin_page_uses_relogin_copy', async () => {
   assert.equal(page.banner.hidden, false);
   assert.equal(
     page.banner.textContent,
-    '離線副本 · 需要重新登入才能更新 · 下載 ' + expectedTime('zh-Hant', 'Asia/Tokyo', RENDERED_AT)
+    '離線副本 · 需要重新登入才能更新 · 下載 ' + expectedTime('zh-Hant', PHONE_TZ, RENDERED_AT)
   );
   // The banner offers the way out: sign in, then land back on this very page.
   const link = page.banner.querySelector('.offline-relogin');
@@ -119,8 +125,8 @@ test('cache_relogin_page_uses_relogin_copy', async () => {
 
 test('saved_line_and_banner_show_published_and_downloaded_dates', async () => {
   const dates =
-    ' · 出版 ' + expectedTime('zh-Hant', 'Asia/Tokyo', KEPT_AT) +
-    ' · 下載 ' + expectedTime('zh-Hant', 'Asia/Tokyo', RENDERED_AT);
+    ' · 出版 ' + expectedTime('zh-Hant', PHONE_TZ, KEPT_AT) +
+    ' · 下載 ' + expectedTime('zh-Hant', PHONE_TZ, RENDERED_AT);
   const opts = { renderedAt: String(RENDERED_AT), publishedAt: KEPT_AT };
   const cached = buildPage({ served: 'cache', ...opts });
   await makeEnv({ page: cached, url: URL_NET }).run();
@@ -192,7 +198,7 @@ test('partial_kept_reply_uses_kept_time_and_unhides_retry', async () => {
   assert.equal(page.status.getAttribute('data-state'), 'kept');
   assert.equal(
     page.msgEl.textContent,
-    '這次更新沒存完，離線時會看到 ' + expectedTime('zh-Hant', 'Asia/Tokyo', KEPT_AT) + ' 的版本'
+    '這次更新沒存完，離線時會看到 ' + expectedTime('zh-Hant', PHONE_TZ, KEPT_AT) + ' 的版本'
   );
   assert.equal(page.retry.hidden, false);
   assert.equal(page.ul.querySelectorAll('li').length, 1);
