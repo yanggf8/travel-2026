@@ -65,15 +65,24 @@ fn page_with_body_attrs(title: &str, body: &str, lang: &str, body_attrs: &str) -
 /// SW rewrites it to "cache"/"cache-relogin" when serving a copy), and
 /// `data-tz` (the destination zone the banner formats the save time in —
 /// omitted when the destination has none; never a guessed zone).
-fn plan_body_attrs(plan_id: &str, owner_chrome: &str, rendered_at_ms: i64, tz: &str) -> String {
+/// `data-published-at` (UTC epoch ms, `plans.updated_at`) is the 出版 date;
+/// omitted when unknown, and the page then shows the download date alone.
+fn plan_body_attrs(
+    plan_id: &str,
+    owner_chrome: &str,
+    rendered_at_ms: i64,
+    tz: &str,
+    published_at_ms: Option<i64>,
+) -> String {
     let view = offline::view_of(owner_chrome);
     let tz_attr = if tz.is_empty() {
         String::new()
     } else {
         format!(" data-tz=\"{}\"", esc(tz))
     };
+    let pub_attr = published_at_ms.map_or(String::new(), |ms| format!(" data-published-at=\"{ms}\""));
     format!(
-        " data-plan-id=\"{}\" data-view=\"{view}\" data-rendered-at=\"{rendered_at_ms}\" data-served=\"net\"{tz_attr}",
+        " data-plan-id=\"{}\" data-view=\"{view}\" data-rendered-at=\"{rendered_at_ms}\" data-served=\"net\"{tz_attr}{pub_attr}",
         esc(plan_id)
     )
 }
@@ -262,7 +271,7 @@ pub fn render_plan_at_with_notes(
         &plan.display_name,
         &body,
         lang,
-        &plan_body_attrs(&plan.plan_id, owner_chrome, rendered_at_ms, &plan.timezone),
+        &plan_body_attrs(&plan.plan_id, owner_chrome, rendered_at_ms, &plan.timezone, plan.updated_at_ms),
     )
 }
 
@@ -538,6 +547,8 @@ const BLOCK_MEMORY_SCRIPT: &str = r#"<script>
   function tdTime(ms){var tz=bd?bd.getAttribute('data-tz'):'';if(!ms||!tz)return '';
     try{return new Intl.DateTimeFormat(d.documentElement.lang||undefined,{timeZone:tz,hourCycle:'h23',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(new Date(ms));}catch(e){return '';}}
   function tdFill(el,attr,ms){var s=el&&el.getAttribute?el.getAttribute(attr):'';s=s||'';return s.indexOf('{time}')<0?s:s.split('{time}').join(tdTime(ms));}
+  function tdDates(){if(!bn||!bd)return '';var o='',p=[['data-l-pub','data-published-at'],['data-l-dl','data-rendered-at']],i,ms;
+    for(i=0;i<p.length;i++){ms=+(bd.getAttribute(p[i][1])||0);if(tdTime(ms))o+=' · '+tdFill(bn,p[i][0],ms);}return o;}
   function osSet(st,msg){if(!os)return;os.setAttribute('data-state',st);os.hidden=false;var m=os.querySelector('.offline-msg');if(m)m.textContent=msg||'';}
   function osFail(){if(!os)return;osSet('failed',os.getAttribute('data-l-failed')||'');if(rt)rt.hidden=false;}
   function osName(u){var i,as=d.querySelectorAll('a[href]');
@@ -550,7 +561,7 @@ const BLOCK_MEMORY_SCRIPT: &str = r#"<script>
     for(var i=0;i<f.length;i++){var li=d.createElement('li');li.textContent=osName(f[i]);ul.appendChild(li);}
     ul.hidden=!f.length;}
   function osReply(m){if(!os)return;
-    if(m.status==='saved'){osSet('saved',(os.getAttribute('data-l-saved')||'').split('{maps}').join(String(m.maps||0)).split('{pdfs}').join(String(m.pdfs||0)));if(rt)rt.hidden=true;}
+    if(m.status==='saved'){osSet('saved',(os.getAttribute('data-l-saved')||'').split('{maps}').join(String(m.maps||0)).split('{pdfs}').join(String(m.pdfs||0))+tdDates());if(rt)rt.hidden=true;}
     else if(m.status==='partial-new'||m.status==='partial-kept'){
       if(m.status==='partial-kept')osSet('kept',tdFill(os,'data-l-kept',m.keptRenderedAt));
       else osSet('partial',(os.getAttribute('data-l-partial')||'').split('{n}').join(String((m.failed||[]).length)));
@@ -571,10 +582,10 @@ const BLOCK_MEMORY_SCRIPT: &str = r#"<script>
   if(bn&&bd){var sv=bd.getAttribute('data-served');
     if(sv==='cache'||sv==='cache-relogin'){
       var bm=bn.querySelector('.offline-banner-msg')||bn;
-      if(sv==='cache-relogin'){bm.textContent=bn.getAttribute('data-l-relogin')||'';
+      if(sv==='cache-relogin'){bm.textContent=(bn.getAttribute('data-l-relogin')||'')+tdDates();
         var rl=bn.querySelector('.offline-relogin');
         if(rl){rl.setAttribute('href','/auth/login?next='+encodeURIComponent(location.pathname+location.search));rl.hidden=false;}}
-      else{var ra=bd.getAttribute('data-rendered-at');bm.textContent=tdFill(bn,'data-l-copy',ra?+ra:0);}
+      else bm.textContent=(bn.getAttribute('data-l-copy')||'')+tdDates();
       bn.hidden=false;}}
   if(os){
     if(!('serviceWorker' in navigator)){osSet('unsupported',os.getAttribute('data-l-unsupported')||'');}
@@ -1784,8 +1795,8 @@ mod tests {
         assert!(!viewer.contains("data-tz="), "{viewer}");
         // The value is escaped like any attribute; other pages keep a bare <body>.
         assert_eq!(
-            plan_body_attrs("a\"b", "", 1731800000000, "Asia/Tokyo"),
-            " data-plan-id=\"a&quot;b\" data-view=\"viewer\" data-rendered-at=\"1731800000000\" data-served=\"net\" data-tz=\"Asia/Tokyo\""
+            plan_body_attrs("a\"b", "", 1731800000000, "Asia/Tokyo", Some(1731700000000)),
+            " data-plan-id=\"a&quot;b\" data-view=\"viewer\" data-rendered-at=\"1731800000000\" data-served=\"net\" data-tz=\"Asia/Tokyo\" data-published-at=\"1731700000000\""
         );
         assert!(page("t", "x", "zh").contains("</head><body>x</body>"));
     }

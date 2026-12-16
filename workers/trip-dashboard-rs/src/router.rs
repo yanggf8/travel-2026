@@ -914,7 +914,8 @@ async fn load_plan(turso_url: &str, token: &str, slug: &str) -> Result<model::Pl
         format!("COALESCE((SELECT slug FROM plan_destinations WHERE plan_id = '{slug}' LIMIT 1), destination)");
     let sqls: Vec<String> = vec![
         format!(
-            "SELECT p.plan_id, d.start_date, d.end_date, pd.display_name \
+            "SELECT p.plan_id, d.start_date, d.end_date, pd.display_name, \
+             strftime('%Y-%m-%dT%H:%M:%SZ', p.updated_at) AS updated_at_utc \
              FROM plans p \
              JOIN date_anchors d ON d.plan_id = p.plan_id \
              LEFT JOIN plan_destinations pd ON pd.plan_id = p.plan_id \
@@ -1133,6 +1134,12 @@ async fn load_plan(turso_url: &str, token: &str, slug: &str) -> Result<model::Pl
         .to_string();
     // Trimmed once here so SSR and the browser's Intl (data-now-tz) see the same zone.
     plan.timezone = tz.clone();
+    plan.updated_at_ms = r[0]
+        .first()
+        .and_then(|row| row.get("updated_at_utc"))
+        .and_then(|v| v.as_str())
+        .and_then(tzfmt::iso_to_epoch_ms)
+        .map(|ms| ms as i64);
     plan.dest_center = dest_center(&r[29]);
     for d in plan.days.iter_mut() {
         d.weather_updated = tzfmt::format_in_tz(&d.weather_sourced_at, &tz).unwrap_or_default();

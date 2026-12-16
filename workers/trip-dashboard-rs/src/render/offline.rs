@@ -43,7 +43,7 @@ pub fn plan_page_headers(view: &str) -> [(&'static str, String); 2] {
 ///      data-l-kept="…{time}…" data-l-failed="…" data-l-unsupported="…">
 ///   <span class="offline-msg"></span><ul class="offline-failed" hidden></ul>
 ///   <button type="button" class="offline-retry" hidden>重試/Retry</button></div>
-/// <div class="offline-banner" id="offline-banner" hidden data-l-copy="…{time}…" data-l-relogin="…">
+/// <div class="offline-banner" id="offline-banner" hidden data-l-copy="…" data-l-relogin="…" data-l-pub="…{time}" data-l-dl="…{time}">
 ///   <span class="offline-banner-msg"></span><a class="offline-relogin" href="/auth/login" hidden>重新登入</a></div>
 /// ```
 pub fn status_bar(lang: &str) -> String {
@@ -53,7 +53,7 @@ pub fn status_bar(lang: &str) -> String {
          data-l-failed=\"{}\" data-l-unsupported=\"{}\">\
          <span class=\"offline-msg\"></span><ul class=\"offline-failed\" hidden></ul>\
          <button type=\"button\" class=\"offline-retry\" hidden>{}</button></div>\
-         <div class=\"offline-banner\" id=\"offline-banner\" hidden data-l-copy=\"{}\" data-l-relogin=\"{}\">\
+         <div class=\"offline-banner\" id=\"offline-banner\" hidden data-l-copy=\"{}\" data-l-relogin=\"{}\" data-l-pub=\"{}\" data-l-dl=\"{}\">\
          <span class=\"offline-banner-msg\"></span>\
          <a class=\"offline-relogin\" href=\"/auth/login\" hidden>{}</a></div>",
         esc(t("offlineSaving", lang)),
@@ -65,6 +65,8 @@ pub fn status_bar(lang: &str) -> String {
         esc(t("offlineRetry", lang)),
         esc(t("offlineCopy", lang)),
         esc(t("offlineRelogin", lang)),
+        esc(t("offlinePublished", lang)),
+        esc(t("offlineDownloaded", lang)),
         esc(t("noteLogin", lang)),
     )
 }
@@ -101,7 +103,7 @@ mod tests {
         assert_eq!(plan_page_headers("owner")[1].1, "owner");
     }
 
-    /// The 10 offline keys (plan's list; `offlineKeptOld` comes from spec §6
+    /// The 12 offline keys (plan's list; `offlineKeptOld` comes from spec §6
     /// step 5) exist as non-empty ZH/EN pairs, EN ASCII per house convention.
     #[test]
     fn offline_i18n_keys_have_zh_and_en() {
@@ -112,6 +114,8 @@ mod tests {
             "offlineRetry",
             "offlineFailed",
             "offlineCopy",
+            "offlinePublished",
+            "offlineDownloaded",
             "offlineRelogin",
             "offlineUnsupported",
             "offlineMiss",
@@ -171,7 +175,7 @@ mod tests {
             let saved = attr_value(&bar, "data-l-saved");
             assert!(saved.contains("{maps}") && saved.contains("{pdfs}"), "{lang}: {saved}");
             assert!(attr_value(&bar, "data-l-partial").contains("{n}"), "{lang}: {bar}");
-            for attr in ["data-l-kept", "data-l-copy"] {
+            for attr in ["data-l-kept", "data-l-pub", "data-l-dl"] {
                 assert!(attr_value(&bar, attr).contains("{time}"), "{lang} {attr}: {bar}");
             }
             // No script inside the status bar (one-inline-script rule).

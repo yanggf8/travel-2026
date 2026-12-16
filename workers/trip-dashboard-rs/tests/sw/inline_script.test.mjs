@@ -86,7 +86,7 @@ test('cache_served_page_sends_no_save_and_shows_banner', async () => {
   // {time} = data-rendered-at formatted in data-tz — never a guessed zone.
   assert.equal(
     page.banner.textContent,
-    '離線副本 · ' + expectedTime('zh-Hant', 'Asia/Tokyo', RENDERED_AT) + ' 儲存，可能不是最新'
+    '離線副本 · 可能不是最新 · 下載 ' + expectedTime('zh-Hant', 'Asia/Tokyo', RENDERED_AT)
   );
 });
 
@@ -96,8 +96,8 @@ test('cache_page_without_tz_strips_time_no_guess', async () => {
   await env.run();
   assert.equal(env.sw.messages.length, 0);
   assert.equal(page.banner.hidden, false);
-  // No data-tz → the {time}-less copy; the zone is never guessed.
-  assert.equal(page.banner.textContent, '離線副本 · {time} 儲存，可能不是最新'.split('{time}').join(''));
+  // No data-tz → no dates at all; the zone is never guessed.
+  assert.equal(page.banner.textContent, '離線副本 · 可能不是最新');
 });
 
 test('cache_relogin_page_uses_relogin_copy', async () => {
@@ -106,12 +106,31 @@ test('cache_relogin_page_uses_relogin_copy', async () => {
   await env.run();
   assert.equal(env.sw.messages.length, 0);
   assert.equal(page.banner.hidden, false);
-  assert.equal(page.banner.textContent, '離線副本 · 需要重新登入才能更新');
+  assert.equal(
+    page.banner.textContent,
+    '離線副本 · 需要重新登入才能更新 · 下載 ' + expectedTime('zh-Hant', 'Asia/Tokyo', RENDERED_AT)
+  );
   // The banner offers the way out: sign in, then land back on this very page.
   const link = page.banner.querySelector('.offline-relogin');
   assert.equal(link.hidden, false, 'sign-in link revealed');
   const u = new URL(URL_NET);
   assert.equal(link.getAttribute('href'), '/auth/login?next=' + encodeURIComponent(u.pathname + u.search));
+});
+
+test('saved_line_and_banner_show_published_and_downloaded_dates', async () => {
+  const dates =
+    ' · 出版 ' + expectedTime('zh-Hant', 'Asia/Tokyo', KEPT_AT) +
+    ' · 下載 ' + expectedTime('zh-Hant', 'Asia/Tokyo', RENDERED_AT);
+  const opts = { renderedAt: String(RENDERED_AT), publishedAt: KEPT_AT };
+  const cached = buildPage({ served: 'cache', ...opts });
+  await makeEnv({ page: cached, url: URL_NET }).run();
+  assert.equal(cached.banner.textContent, '離線副本 · 可能不是最新' + dates);
+
+  const net = buildPage({ served: 'net', ...opts });
+  const env = makeEnv({ page: net, url: URL_NET });
+  await env.run();
+  await env.deliver(0, { status: 'saved', maps: 11, pdfs: 0 });
+  assert.equal(net.msgEl.textContent, '已存好，可離線查看（地圖 11、票券 0）' + dates);
 });
 
 test('plain_cache_page_keeps_relogin_link_hidden', async () => {
@@ -149,7 +168,7 @@ test('net_page_sends_exactly_one_save', async () => {
 test('saved_reply_sets_saved_state_and_keeps_retry_hidden', async () => {
   const { page } = await runNet({ status: 'saved', maps: 2, pdfs: 3 });
   assert.equal(page.status.getAttribute('data-state'), 'saved');
-  assert.equal(page.msgEl.textContent, '已存好，可離線查看（地圖 2、票券 3）');
+  assert.ok(page.msgEl.textContent.startsWith('已存好，可離線查看（地圖 2、票券 3） · 下載 '), page.msgEl.textContent);
   assert.equal(page.retry.hidden, true, 'retry only for partial/failed');
   assert.equal(page.ul.hidden, true, 'no failed list on saved');
 });

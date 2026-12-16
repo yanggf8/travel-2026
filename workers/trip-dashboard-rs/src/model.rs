@@ -407,6 +407,9 @@ pub struct Plan {
     /// Empty when unset — then no live clock and no now card (never a
     /// hardcoded zone).
     pub timezone: String,
+    /// When the plan's content last changed (`plans.updated_at`, UTC epoch ms) —
+    /// the 出版 date beside the download date. None when missing or unparseable.
+    pub updated_at_ms: Option<i64>,
     /// Destination center (`destination_config.lat/lon`, WGS84) — decides the
     /// candidate minimap hub (the legend stop nearest it). None when either is
     /// NULL, non-finite or out of range; the hub then uses the neighbor rule.

@@ -555,8 +555,14 @@ pub fn t(key: &str, lang: &str) -> &'static str {
         ("offlineRetry", true) => "重試",
         ("offlineFailed", false) => "Not saved - this page will not open offline",
         ("offlineFailed", true) => "沒存好，離線時看不到這一頁",
-        ("offlineCopy", false) => "Offline copy - saved {time}, may not be up to date",
-        ("offlineCopy", true) => "離線副本 · {time} 儲存，可能不是最新",
+        ("offlineCopy", false) => "Offline copy - may not be up to date",
+        ("offlineCopy", true) => "離線副本 · 可能不是最新",
+        // The two dates on the saved line and the banner: when the plan was last
+        // changed, and when this copy was downloaded.
+        ("offlinePublished", false) => "Published {time}",
+        ("offlinePublished", true) => "出版 {time}",
+        ("offlineDownloaded", false) => "Downloaded {time}",
+        ("offlineDownloaded", true) => "下載 {time}",
         ("offlineRelogin", false) => "Offline copy - sign in again to update",
         ("offlineRelogin", true) => "離線副本 · 需要重新登入才能更新",
         ("offlineUnsupported", false) => "This browser cannot save for offline use - open it in Safari/Chrome",

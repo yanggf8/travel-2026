@@ -374,7 +374,9 @@ const ZH = {
   kept: '這次更新沒存完，離線時會看到 {time} 的版本',
   failed: '沒存好，離線時看不到這一頁',
   unsupported: '這個瀏覽器不能離線保存，請用 Safari／Chrome 開啟',
-  copy: '離線副本 · {time} 儲存，可能不是最新',
+  copy: '離線副本 · 可能不是最新',
+  pub: '出版 {time}',
+  dl: '下載 {time}',
   relogin: '離線副本 · 需要重新登入才能更新',
   retry: '重試',
   today: '今天',
@@ -384,6 +386,7 @@ export function buildPage({
   planId = 'p1',
   served = 'net',
   renderedAt = '1763395200000',
+  publishedAt = null, // epoch ms; null = attribute omitted
   tz = 'Asia/Tokyo',
   lang = 'zh-Hant',
   now = null, // { date, tz, pinned } — omit for no #sec-now card
@@ -398,6 +401,7 @@ export function buildPage({
   b.setAttribute('data-rendered-at', String(renderedAt));
   b.setAttribute('data-served', served);
   if (tz) b.setAttribute('data-tz', tz);
+  if (publishedAt) b.setAttribute('data-published-at', String(publishedAt));
 
   const status = new El('div', {
     class: 'offline-status',
@@ -424,6 +428,8 @@ export function buildPage({
     hidden: true,
     'data-l-copy': ZH.copy,
     'data-l-relogin': ZH.relogin,
+    'data-l-pub': ZH.pub,
+    'data-l-dl': ZH.dl,
   });
   const bannerMsg = new El('span', { class: 'offline-banner-msg' });
   const relogin = new El('a', { class: 'offline-relogin', href: '/auth/login', hidden: true });
