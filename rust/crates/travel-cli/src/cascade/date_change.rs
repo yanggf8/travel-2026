@@ -12,6 +12,7 @@
 //
 // Writes (on the ACTIVE destination only):
 //   1. date_anchors              — UPDATE start_date / end_date / days
+//   1b. days.date                — shift every day so Day 1 = start_date
 //   2. cascade_dirty_flags       — flip dirty=1 for the 4 date-dependent
 //                                  processes: process_3_4_packages,
 //                                  process_3_transportation,
@@ -110,6 +111,17 @@ pub async fn execute(
         ],
     )
     .await.map_err(|e| e.to_string())?;
+
+    // 2b. Keep the itinerary's own dates in step with the anchor: the dashboard,
+    //     check-hours and the weather commands all read `days.date`.
+    let (moved, main_days) =
+        travel_db::repo::days::shift_to_start(conn, plan_id, active_dest, start, &now_db).await?;
+    if moved > 0 {
+        println!("   Moved {moved} itinerary day(s) to the new dates — recheck weekday closures and timetables");
+    }
+    if main_days > 0 && main_days != days {
+        println!("   ⚠ The itinerary has {main_days} day(s) but the new range has {days}: add or remove days");
+    }
 
     // 3. Flip dirty=1 for the 4 date-dependent processes on the active
     //    destination. The TS cascade does NOT touch process_statuses.

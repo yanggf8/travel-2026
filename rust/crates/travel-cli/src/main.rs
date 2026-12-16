@@ -331,7 +331,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         [cmd, rest @ ..] if cmd == "set-dates" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
-                println!("Usage:\n  travel set-dates <start> <end> [reason]");
+                println!("Usage:\n  travel set-dates <start> <end> [reason] [--plan-id <id>]\n  (also moves every itinerary day so Day 1 = <start>)");
                 return Ok(());
             }
             // Parse: set-dates <start> <end> [reason...]
@@ -342,11 +342,18 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             }
             let start = rest[0].clone();
             let end = rest[1].clone();
-            let reason = if rest.len() > 2 {
-                Some(rest[2..].join(" "))
-            } else {
-                None
-            };
+            // The plan-selection flags are not part of the free-text reason.
+            let mut words: Vec<&str> = Vec::new();
+            let mut it = rest[2..].iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--plan-id" | "--travel-date" | "--travel-start" | "--travel-end" => {
+                        it.next();
+                    }
+                    w => words.push(w),
+                }
+            }
+            let reason = (!words.is_empty()).then(|| words.join(" "));
             // Resolve plan_id (TRAVEL_PLAN_ID env for now, matching TS CLI)
             let plan_id = plan_resolver::resolve_plan_id(rest).await?;
             set_dates::run(start, end, reason, plan_id).await.map_err(|e| e.to_string())?;

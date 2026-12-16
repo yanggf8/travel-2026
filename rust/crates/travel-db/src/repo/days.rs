@@ -290,6 +290,53 @@ pub async fn repoint_variant(
     Ok(())
 }
 
+/// Move every `days.date` of a destination so Day 1 falls on `start` (variants move
+/// with their main day). Returns (rows moved, number of main days); a plan with no
+/// Day 1 yet moves nothing.
+pub async fn shift_to_start(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    start: &str,
+    now_db: &str,
+) -> Result<(u64, i64), String> {
+    let mut rows = conn
+        .query(
+            "SELECT CAST(julianday(?3) - julianday( \
+                 (SELECT date FROM days WHERE plan_id = ?1 AND destination = ?2 AND day_number = 1) \
+             ) AS INTEGER), \
+             (SELECT COUNT(*) FROM days WHERE plan_id = ?1 AND destination = ?2 AND variant_of IS NULL)",
+            libsql::params![plan_id.to_string(), destination.to_string(), start.to_string()],
+        )
+        .await
+        .map_err(|e| format!("days shift query failed: {e}"))?;
+    let row = rows
+        .next()
+        .await
+        .map_err(|e| format!("days shift row read failed: {e}"))?
+        .ok_or("days shift query returned no row")?;
+    let delta: Option<i64> = row.get(0).map_err(|e| format!("days shift delta: {e}"))?;
+    let main_days: i64 = row.get(1).map_err(|e| format!("days shift count: {e}"))?;
+    let delta = match delta {
+        Some(d) if d != 0 => d,
+        _ => return Ok((0, main_days)),
+    };
+    let moved = conn
+        .execute(
+            "UPDATE days SET date = date(date, ?1), updated_at = ?2 \
+             WHERE plan_id = ?3 AND destination = ?4 AND date(date) IS NOT NULL",
+            libsql::params![
+                format!("{delta:+} days"),
+                now_db.to_string(),
+                plan_id.to_string(),
+                destination.to_string()
+            ],
+        )
+        .await
+        .map_err(|e| format!("days shift failed: {e}"))?;
+    Ok((moved, main_days))
+}
+
 /// (date, day_type) of one day row.
 pub async fn date_and_type(
     conn: &Connection,
