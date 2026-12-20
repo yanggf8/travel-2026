@@ -14,6 +14,7 @@ use scraper::{ElementRef, Html, Selector};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::fit_view::{FitView, pick, price_text};
 use crate::verify_site::{Check, Next};
 
 /// Owner-only controls a viewer page must never carry (worker render/share.rs).
@@ -107,6 +108,18 @@ pub(crate) struct Toc {
     pub(crate) search_served_hidden: bool,
 }
 
+/// One `.fit-agency-offer` card of the FIT section as the page renders it
+/// (whitespace collapsed).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FitPageCard {
+    pub(crate) agency: String,
+    /// The agency block carries the recommended / booked highlight.
+    pub(crate) highlighted: bool,
+    /// `.fit-detail-price`; None when the card has no price row.
+    pub(crate) price: Option<String>,
+    pub(crate) text: String,
+}
+
 /// Everything layer 1 reads from one page.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PageDoc {
@@ -149,6 +162,14 @@ pub(crate) struct PageDoc {
     pub(crate) now_date: Option<String>,
     /// `section.quick-info#sec-quick` exists.
     pub(crate) quick_info: bool,
+    /// FIT cards inside the booking summary.
+    pub(crate) fit_cards: Vec<FitPageCard>,
+    /// `.fit-compare` paragraph (whitespace collapsed).
+    pub(crate) fit_compare: Option<String>,
+}
+
+fn collapse(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub(crate) fn parse_page(html: &str) -> PageDoc {
@@ -293,6 +314,19 @@ pub(crate) fn parse_page(html: &str) -> PageDoc {
                 .is_some_and(|b| b.value().attr("hidden").is_some()),
         });
     }
+    for agency in body.select(&sel("section.booking-summary details.fit-agency")) {
+        let name = agency.select(&sel(".fit-agency-name")).next().map(text_of).unwrap_or_default();
+        for offer in agency.select(&sel(".fit-agency-offer")) {
+            out.fit_cards.push(FitPageCard {
+                agency: collapse(&name),
+                highlighted: has_class(agency, "is-recommended"),
+                price: offer.select(&sel(".fit-detail-price")).next().map(|p| collapse(&text_of(p))),
+                text: collapse(&text_of(offer)),
+            });
+        }
+    }
+    out.fit_compare =
+        body.select(&sel("section.booking-summary .fit-compare")).next().map(|c| collapse(&text_of(c)));
     let summary = sel("summary.day-variant-summary");
     for d in body.select(&sel("details.day-variant")) {
         out.variants.push(VariantBlock {
@@ -475,6 +509,70 @@ pub(crate) fn page_checks(http: u16, doc: &PageDoc, lang: Lang, plan_id: &str) -
         },
     ));
     out
+}
+
+/// The FIT section against the stored FIT list: every offer the dashboard should
+/// show is there with its price, flights, hotel, room, reason and highlight, and
+/// nothing else is.
+pub(crate) fn fit_check(doc: &PageDoc, view: &FitView, lang: Lang) -> Check {
+    let zh = lang == Lang::Zh;
+    let shown = view.shown();
+    let by_marker = view.booked_by_marker();
+    let mut problems: Vec<String> = view
+        .missing_offers()
+        .iter()
+        .map(|id| format!("listed offer {id} has no offers row, so the page drops it"))
+        .collect();
+    if !shown.is_empty() && doc.fit_cards.is_empty() {
+        problems.push(format!("no FIT section on the page ({} offer(s) expected)", shown.len()));
+        return Check::fail(problems.join("; "), Some(Next::Deploy));
+    }
+    let mut left: Vec<&FitPageCard> = doc.fit_cards.iter().collect();
+    for card in &shown {
+        let mut want = vec![pick(zh, &card.room_zh, &card.room_en), pick(zh, &card.note_zh, &card.note_en)];
+        // A marker-booked card shows the plan's real flights, hotel and no quote price.
+        if !by_marker {
+            want.extend([card.flight_outbound.as_str(), card.flight_return.as_str(), card.hotel_name.as_str()]);
+        }
+        let price = if by_marker || card.price_per_person <= 0 { None } else { Some(price_text(card)) };
+        let matches = |p: &FitPageCard| {
+            p.agency == collapse(card.agency())
+                && want.iter().all(|w| p.text.contains(&collapse(w)))
+                && price.as_ref().is_none_or(|want| {
+                    // "TWD 21,908" must end there: not a prefix of "TWD 21,9081".
+                    p.price.as_deref().and_then(|got| got.strip_prefix(want.as_str())).is_some_and(|rest| {
+                        !rest.starts_with(|c: char| c.is_ascii_digit() || c == ',')
+                    })
+                })
+                && (p.highlighted || !(card.recommended || by_marker))
+        };
+        match left.iter().position(|p| matches(p)) {
+            Some(i) => {
+                left.remove(i);
+            }
+            None => problems.push(format!(
+                "no card showing {} {} with its flights, hotel, room, reason and recommendation",
+                card.agency(),
+                price_text(card)
+            )),
+        }
+    }
+    if !left.is_empty() {
+        let names: Vec<&str> = left.iter().map(|p| p.agency.as_str()).collect();
+        problems.push(format!("{} card(s) not matching the FIT list: {}", left.len(), names.join(", ")));
+    }
+    let compare = collapse(pick(zh, &view.compare_zh, &view.compare_en));
+    if !shown.is_empty() && !view.is_booked() && !compare.is_empty() && doc.fit_compare.as_deref() != Some(&compare) {
+        problems.push("the comparison paragraph is missing or differs".to_string());
+    }
+    if !problems.is_empty() {
+        return Check::fail(problems.join("; "), None);
+    }
+    if shown.is_empty() {
+        Check::pass("no FIT list")
+    } else {
+        Check::pass(format!("{} FIT offer(s) shown as stored", shown.len()))
+    }
 }
 
 /// The 目錄 / collapsible-block checks (worker render/mod.rs `page_toc`): the page
@@ -1273,6 +1371,70 @@ mod tests {
         }
         assert_eq!(doc.overview, Some(0));
         assert_eq!(doc.figures.len(), 3);
+    }
+
+    fn fit_card_html(agency: &str, class: &str, price: &str, reason: &str) -> String {
+        format!(
+            "<details class=\"fit-agency{class}\" open><summary><span class=\"fit-agency-name\">{agency}</span></summary>\
+             <div class=\"fit-agency-offer\"><div>BR106</div><div>博多飯店</div>\
+             <span class=\"fit-detail-price\">{price}</span><div class=\"fit-offer-reason\">{reason}</div></div></details>"
+        )
+    }
+
+    fn fit_page(compare: &str, cards: &[String]) -> PageDoc {
+        parse_page(&page(
+            "zh-TW",
+            "",
+            &format!(
+                "<section class=\"booking-summary summary-box\"><div class=\"fit-compare\">{compare}</div>{}</section>",
+                cards.concat()
+            ),
+        ))
+    }
+
+    #[test]
+    fn fit_section_must_show_every_stored_offer() {
+        let view = crate::fit_view::tests::view();
+        let lion = fit_card_html("lion旅遊", " is-recommended", "TWD 21,908／人", "lion理由");
+        let ez = fit_card_html("ez旅遊", "", "TWD 22,314／人", "ez理由");
+        let ok = fit_check(&fit_page("同航班比較", &[lion.clone(), ez.clone()]), &view, Lang::Zh);
+        assert_eq!(ok.level, Level::Pass, "{ok:?}");
+
+        let none = fit_check(&fit_page("", &[]), &view, Lang::Zh);
+        assert!(none.level == Level::Fail && none.detail.contains("no FIT section"), "{none:?}");
+
+        let stale = fit_card_html("ez旅遊", "", "TWD 22,999／人", "ez理由");
+        let plain = fit_card_html("lion旅遊", "", "TWD 21,908／人", "lion理由");
+        for (what, compare, cards) in [
+            ("one offer gone", "同航班比較", vec![lion.clone()]),
+            ("old price", "同航班比較", vec![lion.clone(), stale]),
+            ("no highlight", "同航班比較", vec![plain, ez.clone()]),
+            ("old comparison", "舊文字", vec![lion.clone(), ez.clone()]),
+            ("extra card", "同航班比較", vec![lion.clone(), ez.clone(), ez.clone()]),
+        ] {
+            let c = fit_check(&fit_page(compare, &cards), &view, Lang::Zh);
+            assert_eq!(c.level, Level::Fail, "{what}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn fit_check_passes_without_a_list_and_fails_on_a_missing_offers_row() {
+        let empty = fit_page("", &[]);
+        assert_eq!(fit_check(&empty, &FitView::default(), Lang::Zh).level, Level::Pass);
+        let mut view = FitView::default();
+        view.cards.push(travel_db::repo::plan_fit_offers::FitCard { offer_id: "gone-1".into(), ..Default::default() });
+        let c = fit_check(&empty, &view, Lang::Zh);
+        assert!(c.level == Level::Fail && c.detail.contains("gone-1"), "{c:?}");
+    }
+
+    #[test]
+    fn a_marker_booked_fit_shows_one_highlighted_card_without_the_quote() {
+        let mut view = crate::fit_view::tests::view();
+        view.p4_booked = true;
+        view.cards[1].booked = true;
+        let html = "<section class=\"booking-summary\"><details class=\"fit-agency is-recommended\"><span class=\"fit-agency-name\">ez旅遊</span><div class=\"fit-agency-offer\">JX840 ez理由</div></details></section>";
+        let c = fit_check(&parse_page(&page("zh-TW", "", html)), &view, Lang::Zh);
+        assert_eq!(c.level, Level::Pass, "{c:?}");
     }
 
     fn toc_verdict(html: &str) -> Check {

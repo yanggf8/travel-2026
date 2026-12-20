@@ -26,11 +26,13 @@ const SESSIONS_IN_ORDER: &[&str] = &["morning", "noon", "afternoon", "evening"];
 pub async fn run(args: &[String], full: bool) -> Result<(), String> {
     let plan_id = crate::plan_resolver::resolve_plan_id(args).await?;
     let view = plan::load(&plan_id).await?;
-    print!("{}", render(&view, full));
+    let conn = crate::db::connect_read().await?;
+    let fit = crate::fit_view::load(&conn, &plan_id, &view.active_destination).await?;
+    print!("{}", render(&view, &fit, full));
     Ok(())
 }
 
-fn render(view: &PlanView, full: bool) -> String {
+fn render(view: &PlanView, fit: &crate::fit_view::FitView, full: bool) -> String {
     let mut out = String::new();
     // Header (box + blank line).
     out.push('\n');
@@ -94,6 +96,8 @@ fn render(view: &PlanView, full: bool) -> String {
             d.day_number, format_date(&d.date), d.theme
         ));
     }
+
+    out.push_str(&crate::fit_view::render_status(fit));
 
     if full {
         render_flight(&mut out, view);

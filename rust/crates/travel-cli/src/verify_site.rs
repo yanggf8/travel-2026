@@ -19,7 +19,7 @@
 //! background (not the bare grid), title and © credit ink in their reserved
 //! strips (FAIL); flatness and CARTO-style repeated text stamps (WARN only).
 //!
-//! Layer 1 (page / lang / owner / ident / slot / legend / cached / extra):
+//! Layer 1 (page / lang / owner / ident / fit / slot / legend / cached / extra):
 //! each plan gets a verify token for this run only
 //! (`plan_share_tokens.created_by='verify-site'`, minted before its viewer page
 //! is fetched and DELETED right after, error or not; leftovers of an
@@ -578,6 +578,8 @@ async fn viewer_page_checks(
         m
     };
     let legends = read_legend_rows(conn, plan).await?;
+    let destination = crate::cascade::common::resolve_active_destination(conn, plan, None).await?;
+    let fit = crate::fit_view::load(conn, plan, &destination).await?;
     let base = Url::parse(&format!("https://{host}/")).map_err(|e| format!("dashboard host {host:?}: {e}"))?;
     // Pin the dashboard clock outside the trip window (the day before the first
     // main day): during a trip the worker serves a 現在・接下來 card and collapses
@@ -632,6 +634,7 @@ async fn viewer_page_checks(
         for (layer, check) in page::variant_checks(&doc, &variants, &labels_for(lang), trip_days) {
             tally.emit(plan, layer, code, &check);
         }
+        tally.emit(plan, "fit", code, &page::fit_check(&doc, &fit, lang));
         for (layer, check) in page::toc_checks(&doc) {
             tally.emit(plan, layer, code, &check);
         }

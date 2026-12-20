@@ -286,3 +286,90 @@ pub async fn booking_states(conn: &Connection) -> Result<Vec<FitBookingState>, S
     }
     Ok(out)
 }
+
+/// One listed FIT offer with everything the dashboard card shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FitCard {
+    pub offer_id: String,
+    /// The `offers` row exists; the dashboard silently drops a listed id without one.
+    pub offer_exists: bool,
+    pub booked: bool,
+    pub source_id: String,
+    /// `ota_sources.name`, '' when the source is not catalogued.
+    pub source_name: String,
+    pub price_per_person: i64,
+    pub currency: String,
+    pub hotel_name: String,
+    pub airline: String,
+    pub flight_outbound: String,
+    pub flight_return: String,
+    pub departure_date: String,
+    pub return_date: String,
+    pub recommended: bool,
+    pub note_zh: String,
+    pub note_en: String,
+    pub room_zh: String,
+    pub room_en: String,
+}
+
+impl FitCard {
+    /// The agency as the dashboard names it: catalogue name, else the raw source id.
+    pub fn agency(&self) -> &str {
+        if self.source_name.is_empty() { &self.source_id } else { &self.source_name }
+    }
+}
+
+/// The listed FIT offers joined to offer, agency name and agency note, cheapest
+/// first (the dashboard's order).
+pub async fn cards(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+) -> Result<Vec<FitCard>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT f.offer_id, o.id IS NOT NULL, f.booked, COALESCE(o.source_id, ''), \
+                    COALESCE(os.name, ''), COALESCE(o.price_per_person, 0), COALESCE(o.currency, ''), \
+                    COALESCE(NULLIF(o.hotel_name, ''), o.name, ''), COALESCE(o.airline, ''), \
+                    COALESCE(o.flight_outbound, ''), COALESCE(o.flight_return, ''), \
+                    COALESCE(o.departure_date, ''), COALESCE(o.return_date, ''), \
+                    COALESCE(n.recommended, 0), COALESCE(n.body_zh, ''), COALESCE(n.body_en, ''), \
+                    COALESCE(n.room_zh, ''), COALESCE(n.room_en, '') \
+             FROM plan_fit_offers f \
+             LEFT JOIN offers o ON o.id = f.offer_id \
+             LEFT JOIN ota_sources os ON os.source_id = o.source_id \
+             LEFT JOIN plan_fit_notes n ON n.plan_id = f.plan_id AND n.destination = f.destination \
+               AND n.source_id = o.source_id AND n.source_id <> '' \
+             WHERE f.plan_id = ?1 AND f.destination = ?2 \
+             ORDER BY o.price_per_person, f.sort_order, f.offer_id",
+            libsql::params![plan_id.to_string(), destination.to_string()],
+        )
+        .await
+        .map_err(|e| format!("plan_fit_offers cards failed: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next().await.map_err(|e| e.to_string())? {
+        let text = |i: i32| r.get::<String>(i).map_err(|e| format!("plan_fit_offers cards column {i}: {e}"));
+        let int = |i: i32| r.get::<i64>(i).map_err(|e| format!("plan_fit_offers cards column {i}: {e}"));
+        out.push(FitCard {
+            offer_id: text(0)?,
+            offer_exists: int(1)? == 1,
+            booked: int(2)? == 1,
+            source_id: text(3)?,
+            source_name: text(4)?,
+            price_per_person: int(5)?,
+            currency: text(6)?,
+            hotel_name: text(7)?,
+            airline: text(8)?,
+            flight_outbound: text(9)?,
+            flight_return: text(10)?,
+            departure_date: text(11)?,
+            return_date: text(12)?,
+            recommended: int(13)? == 1,
+            note_zh: text(14)?,
+            note_en: text(15)?,
+            room_zh: text(16)?,
+            room_en: text(17)?,
+        });
+    }
+    Ok(out)
+}

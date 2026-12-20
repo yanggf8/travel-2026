@@ -14,6 +14,7 @@ mod db_query_offers;
 mod db_status;
 mod db_token_status;    // db token-status (diagnose Turso credential resolution)
 mod destination_ref;
+mod fit_view;
 mod flights;
 mod flow_decision; // flow-decision — audited stage entry/skip/mode recorder (F6)
 mod freshness;
