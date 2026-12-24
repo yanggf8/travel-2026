@@ -88,8 +88,9 @@ fn day_route_caption(day_number: i64, lang: &str) -> String {
 /// Numbered-pin legend under a map: one item per pin, "N name", each linking to a
 /// keyless Google Maps search on the pin's coordinates. Rendered only when the map
 /// itself is present — stale legend rows for an absent map must not leak out.
-/// Rows that carry a day render grouped by day — a heading with the day's pin
-/// color and 第 N 天 / Day N, then that day's pins by the number drawn on them;
+/// Each item's badge copies its pin: same ring color, tint and number.
+/// Rows that carry a day render grouped by day — 第 N 天 / Day N, then that
+/// day's pins by the number drawn on them;
 /// a variant map uses its localized main-day option label instead. Day-less rows
 /// (logistics maps, older snapshots) render as one flat list.
 fn map_legend_html(legend: &[LegendStop], lang: &str) -> String {
@@ -105,7 +106,7 @@ fn map_legend_html_with_option(
         return String::new();
     }
     if legend.iter().all(|s| s.day_number.is_none()) {
-        return legend_list_html(legend.iter());
+        return legend_list_html(legend.iter(), lang);
     }
     // Days in first-appearance (seq) order; each day's rows keep their order.
     let mut days: Vec<i64> = Vec::new();
@@ -115,26 +116,24 @@ fn map_legend_html_with_option(
         }
     }
     let mut h = String::from("<div class=\"map-legend-days\">");
+    // snapshot-maps draws the day number on the pins of a several-day map.
+    if days.len() > 1 && legend.iter().all(|s| s.day_number.is_none() || s.day_number == s.pin_no) {
+        h.push_str(&format!("<p class=\"leg-hint\">{}</p>", esc(i18n::t("legendDayHint", lang))));
+    }
     for d in days {
         let rows = legend.iter().filter(|s| s.day_number == Some(d));
-        let swatch = legend
-            .iter()
-            .filter(|s| s.day_number == Some(d))
-            .find_map(|s| s.color.as_deref().filter(|c| is_hex_color(c)))
-            .map(|c| format!("<span class=\"leg-swatch\" style=\"background:{c}\"></span>"))
-            .unwrap_or_default();
         let label = option_label
             .map(str::to_owned)
             .unwrap_or_else(|| i18n::tf("dayLabel", lang, &[("day", &d.to_string())]));
         h.push_str(&format!(
-            "<div class=\"map-legend-day\"><div class=\"leg-day\">{swatch}{}</div>{}</div>",
+            "<div class=\"map-legend-day\"><div class=\"leg-day\">{}</div>{}</div>",
             esc(&label),
-            legend_list_html(rows),
+            legend_list_html(rows, lang),
         ));
     }
     let day_less: Vec<&LegendStop> = legend.iter().filter(|s| s.day_number.is_none()).collect();
     if !day_less.is_empty() {
-        h.push_str(&legend_list_html(day_less.into_iter()));
+        h.push_str(&legend_list_html(day_less.into_iter(), lang));
     }
     h.push_str("</div>");
     h
@@ -142,16 +141,25 @@ fn map_legend_html_with_option(
 
 /// One `<ol class="map-legend">` of pins, numbered by `pin_no` (the number on
 /// the PNG), falling back to `seq` for rows written before `pin_no` existed.
-fn legend_list_html<'a>(rows: impl Iterator<Item = &'a LegendStop>) -> String {
+fn legend_list_html<'a>(rows: impl Iterator<Item = &'a LegendStop>, lang: &str) -> String {
     let mut h = String::from("<ol class=\"map-legend\">");
     for s in rows {
+        let color = s
+            .color
+            .as_deref()
+            .filter(|c| is_hex_color(c))
+            .map(|c| format!(" style=\"--pin:{c}\""))
+            .unwrap_or_default();
+        let number = match s.pin_no.unwrap_or(s.seq) {
+            0 => "H".to_string(), // a day-less stay on a map numbered by day
+            n => n.to_string(),
+        };
         h.push_str(&format!(
-            "<li><span class=\"leg-num\">{}</span><a href=\"https://www.google.com/maps?q={},{}\" \
+            "<li><span class=\"leg-num\"{color}>{number}</span><a href=\"https://www.google.com/maps?q={},{}\" \
              target=\"_blank\" rel=\"noopener\">{}</a></li>",
-            s.pin_no.unwrap_or(s.seq),
             s.lat,
             s.lon,
-            esc(&s.label),
+            esc(super::day::bilingual_half(&s.label, lang)),
         ));
     }
     h.push_str("</ol>");
@@ -581,23 +589,22 @@ mod tests {
         let day2 = h.find(">第 2 天</div>").expect("day 2 heading");
         assert!(day1 < h.find("金閣寺").unwrap() && h.find("清水寺").unwrap() < day2, "{h}");
         assert!(day2 < h.find("伏見稻荷").unwrap(), "{h}");
-        // Swatches carry the DB colors (either hex case).
-        assert!(h.contains("<span class=\"leg-swatch\" style=\"background:#e6194b\"></span>第 1 天"), "{h}");
-        assert!(h.contains("<span class=\"leg-swatch\" style=\"background:#3CB44B\"></span>第 2 天"), "{h}");
+        // Badges carry the DB colors (either hex case).
+        assert!(h.contains("<span class=\"leg-num\" style=\"--pin:#e6194b\">2</span>"), "{h}");
         // Items are numbered by the number drawn on the pin, not by seq.
         let day2_list = &h[day2..];
-        assert!(day2_list.contains("<span class=\"leg-num\">1</span><a href=\"https://www.google.com/maps?q=35.03,135\""), "{h}");
-        assert!(!h.contains("<span class=\"leg-num\">3</span>"), "{h}");
+        assert!(day2_list.contains("<span class=\"leg-num\" style=\"--pin:#3CB44B\">1</span><a href=\"https://www.google.com/maps?q=35.03,135\""), "{h}");
+        assert!(!h.contains(">3</span>") && !h.contains("leg-hint"), "{h}");
         // Links and escaping as in the flat legend.
         assert!(h.contains(">伏見稻荷</a>"), "{h}");
 
         let en = map_legend_html(&legend, "en");
-        assert!(en.contains("</span>Day 1</div>") && en.contains("</span>Day 2</div>"), "{en}");
+        assert!(en.contains(">Day 1</div>") && en.contains(">Day 2</div>"), "{en}");
         assert!(!en.contains("第 1 天"), "{en}");
     }
 
     #[test]
-    fn swatch_only_for_a_strict_hex_color() {
+    fn badge_color_only_for_a_strict_hex_color() {
         for bad in [
             "red",
             "#e6194",
@@ -609,18 +616,18 @@ mod tests {
             "",
         ] {
             let h = map_legend_html(&[day_leg(1, 1, 1, bad, "a")], "zh");
-            assert!(!h.contains("leg-swatch"), "{bad:?} → {h}");
+            assert!(!h.contains("--pin:"), "{bad:?} → {h}");
             assert!(!h.contains("<script>"), "{bad:?} → {h}");
             assert!(h.contains(">第 1 天</div>"), "the day heading stays: {h}");
         }
-        // A later row of the same day may supply the color.
+        // Each row carries its own color.
         let h = map_legend_html(&[day_leg(1, 1, 1, "nope", "a"), day_leg(2, 1, 2, "#0080ff", "b")], "zh");
-        assert!(h.contains("background:#0080ff"), "{h}");
-        // No color recorded at all: heading without a swatch.
+        assert!(h.contains("--pin:#0080ff"), "{h}");
+        // No color recorded at all: a plain badge.
         let mut bare = day_leg(1, 4, 1, "", "a");
         bare.color = None;
         let h = map_legend_html(&[bare], "en");
-        assert!(!h.contains("leg-swatch") && h.contains(">Day 4</div>"), "{h}");
+        assert!(!h.contains("--pin:") && h.contains(">Day 4</div>"), "{h}");
     }
 
     #[test]
@@ -641,7 +648,7 @@ mod tests {
         hotel.pin_no = Some(1);
         hotel.color = Some("#1565c0".into());
         let h = map_legend_html(&[hotel], "zh");
-        assert!(h.starts_with("<ol class=\"map-legend\">") && !h.contains("leg-swatch"), "{h}");
+        assert!(h.starts_with("<ol class=\"map-legend\">") && h.contains("--pin:#1565c0"), "{h}");
         // A day-less row beside day rows (a domestic stay on plan.png) trails
         // the day groups as its own list.
         let mut stay = leg(3, "海論民宿", 25.1, 121.8);
@@ -652,6 +659,23 @@ mod tests {
         assert!(stay_at > last_day, "{h}");
         assert_eq!(h.matches("<ol class=\"map-legend\">").count(), 3, "{h}");
         assert!(h.ends_with("</ol></div>"), "{h}");
+    }
+
+    #[test]
+    fn a_map_numbered_by_day_says_so_and_shows_one_language() {
+        let mut stay = leg(3, "海論民宿", 25.1, 121.8);
+        stay.pin_no = Some(0);
+        let legend = [
+            day_leg(1, 2, 2, "#e6194b", "伏見稻荷大社｜Fushimi Inari"),
+            day_leg(2, 3, 3, "#3cb44b", "平等院｜Byodo-in"),
+            stay,
+        ];
+        let zh = map_legend_html(&legend, "zh");
+        assert!(zh.contains("<p class=\"leg-hint\">圈內數字是第幾天"), "{zh}");
+        assert!(zh.contains(">2</span>") && zh.contains(">伏見稻荷大社</a>") && !zh.contains("Fushimi"), "{zh}");
+        assert!(zh.contains("<span class=\"leg-num\">H</span>"), "{zh}");
+        let en = map_legend_html(&legend, "en");
+        assert!(en.contains(">Byodo-in</a>") && !en.contains("平等院"), "{en}");
     }
 
     #[test]

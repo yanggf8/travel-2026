@@ -299,6 +299,9 @@ pub fn t(key: &str, lang: &str) -> &'static str {
         ("ownerSignIn", false) => "Owner? Sign in",
         ("ownerSignIn", true) => "擁有者？登入",
         // map slots (feature: server-side missing detection)
+        // hint above the legend of a map whose pins carry the day number
+        ("legendDayHint", false) => "The number in a circle is the day. Tap a name to open Google Maps.",
+        ("legendDayHint", true) => "圈內數字是第幾天。點名稱開 Google 地圖。",
         ("tripOverview", false) => "Sightseeing overview",
         ("tripOverview", true) => "景點總覽",
         ("planLogisticsMap", false) => "Hotels & airports",
@@ -352,6 +355,13 @@ pub fn t(key: &str, lang: &str) -> &'static str {
         ("packItemOneDay", true) => "{item}（{n} 天）",
         ("packItemDays", false) => "{item} ({n} days)",
         ("packItemDays", true) => "{item}（{n} 天）",
+        // trip outline (render/day.rs trip_outline): heading + column labels
+        ("tripOutline", false) => "Trip outline",
+        ("tripOutline", true) => "行程總綱",
+        ("outlineTheme", false) => "Plan",
+        ("outlineTheme", true) => "當天重點",
+        ("outlineStops", false) => "Stops",
+        ("outlineStops", true) => "景點與活動",
         // meal overview (render/day.rs meal_overview): heading + column labels
         // (the date column reuses wxDate); dateOption labels a day-variant row —
         // ZH has no space after the full-width （六） paren: 「11/15（日）· 晴天方案」

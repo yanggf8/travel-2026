@@ -656,52 +656,44 @@ h1 {
 .map-legend li {
   display: flex;
   align-items: center;
-  gap: 4px;
-  font-size: 12px;
+  gap: 6px;
+  font-size: 13px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
+/* The badge copies its pin on the PNG: ring color, light tint, dark number. */
 .map-legend .leg-num {
+  --pin: #2d3d4f;
   flex: none;
-  min-width: 16px;
-  height: 16px;
+  box-sizing: border-box;
+  min-width: 20px;
+  height: 20px;
   padding: 0 3px;
-  border-radius: 8px;
-  background: #2d3d4f;
-  color: #fff;
-  font-size: 10px;
+  border: 2px solid var(--pin);
+  border-radius: 10px;
+  background: var(--card);
+  background: color-mix(in srgb, var(--pin) 18%, #fff);
+  color: #18222e;
+  font-size: 11px;
   font-weight: 700;
   line-height: 16px;
   text-align: center;
 }
-/* Multi-day maps (overview, day-trip / airport-day insets): the legend groups
-   pins by day under a heading whose swatch is the day's pin color (from the
-   DB row, never hardcoded here); each day's pins are numbered from 1. */
+/* Multi-day maps (overview, day-trip / airport-day insets): one line per day,
+   the day on the left, its places on the right. */
 .map-legend-days {
   padding: 6px 10px 2px;
   background: var(--card);
   border-top: 1px solid var(--border);
 }
+.leg-hint { margin: 2px 0 6px; font-size: 12px; color: var(--text-dim); }
+.map-legend-day { display: grid; grid-template-columns: 4.2em minmax(0, 1fr); align-items: baseline; }
 .map-legend-days .map-legend {
   padding: 2px 0 6px;
   border-top: 0;
   background: none;
 }
-.map-legend-day .leg-day {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-dim);
-}
-.leg-swatch {
-  flex: none;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  box-shadow: 0 0 0 1.5px #fff, 0 0 0 2.5px rgba(0,0,0,0.15);
-}
+.map-legend-day .leg-day { font-size: 12px; font-weight: 600; color: var(--text-dim); }
 .map-missing {
   border: 2px dashed var(--border);
   box-shadow: none;
@@ -982,18 +974,18 @@ details[data-block][open] > summary::after { transform: rotate(90deg); }
 details[data-block] > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 details[data-block] > summary > h2 { min-width: 0; overflow-wrap: anywhere; }
 /* TOC targets land a little below the viewport top. */
-.page-toc, section.now-card, section.quick-info, section.booking-summary, section.plan-documents, .weather-overview, .meal-overview, section.day, details.day-variant { scroll-margin-top: 8px; }
+.page-toc, section.now-card, section.quick-info, section.booking-summary, section.plan-documents, .weather-overview, .meal-overview, .trip-outline, .plan-maps, section.day, details.day-variant { scroll-margin-top: 8px; }
 
 /* ---- Weather overview (天氣總覽) and meal overview (用餐總覽): one shared
    card/heading style ---- */
-.weather-overview, .meal-overview {
+.weather-overview, .meal-overview, .trip-outline {
   background: var(--card);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   padding: 16px;
   margin-top: 16px;
 }
-.weather-overview h2, .meal-overview h2 {
+.weather-overview h2, .meal-overview h2, .trip-outline h2 {
   margin: 0;
   font-size: 13px;
   font-weight: 600;
@@ -1084,6 +1076,29 @@ details[data-block] > summary > h2 { min-width: 0; overflow-wrap: anywhere; }
   .meal-table tr > :last-child { padding-right: 0; }
   .meal-table .ml-session { white-space: nowrap; }
   .ml-main::before, .ml-backup::before { content: none; }
+}
+
+/* ---- Trip outline (行程總綱): the card/heading rules are shared with the
+   weather overview above. Phone: date + theme on one line, stops below. ---- */
+.outline-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 14px; }
+.outline-table thead { display: none; }
+.outline-table tbody { display: block; }
+.outline-table tr { display: block; padding: 8px 0; border-top: 1px solid var(--border); }
+.outline-table th, .outline-table td { display: block; text-align: left; font-weight: 400; overflow-wrap: anywhere; }
+.outline-table th.ol-date { font-weight: 600; }
+.ol-date a { color: var(--accent); }
+.ol-theme { font-weight: 600; }
+.ol-stops { color: var(--text-dim); font-size: 13px; }
+.ol-stops ul { list-style: none; margin: 0; padding: 0; }
+@media (min-width: 560px) {
+  .outline-table thead { display: table-header-group; }
+  .outline-table tbody { display: table-row-group; }
+  .outline-table tr { display: table-row; }
+  .outline-table th, .outline-table td { display: table-cell; padding: 6px 8px; border-top: 1px solid var(--border); vertical-align: top; }
+  .outline-table thead th { border-top: 0; font-size: 12px; font-weight: 600; color: var(--text-dim); white-space: nowrap; }
+  .outline-table th.ol-date { white-space: nowrap; }
+  .outline-table tr > :first-child { padding-left: 0; }
+  .outline-table tr > :last-child { padding-right: 0; }
 }
 
 /* ---- Session blocks ---- */

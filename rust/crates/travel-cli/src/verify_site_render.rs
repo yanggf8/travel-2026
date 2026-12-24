@@ -265,14 +265,14 @@ pub(crate) const METRICS_JS: &str = r#"(function () {
 })()"#;
 
 /// Document-coordinate rects of the TOC, the 現在・接下來 and 常用資訊 cards,
-/// the day cards, booking summary, plan documents, weather overview and meal
-/// overview, in document order — the screenshot
+/// the day cards, booking summary, plan documents, weather overview, meal
+/// overview, trip outline and plan maps, in document order — the screenshot
 /// clips. Evaluated only after the viewport has been grown to the page height
 /// (see the module doc), so the rects match the layout `captureBeyondViewport`
 /// renders.
 pub(crate) const SHOT_RECTS_JS: &str = r#"(function () {
   var shots = [];
-  document.querySelectorAll('nav.page-toc, section.now-card, section.quick-info, section.day, section.booking-summary, section.plan-documents, details.weather-overview, details.meal-overview').forEach(function (el) {
+  document.querySelectorAll('nav.page-toc, section.now-card, section.quick-info, section.day, section.booking-summary, section.plan-documents, details.weather-overview, details.meal-overview, details.trip-outline, div.plan-maps').forEach(function (el) {
     var r = el.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) return;
     shots.push({ x: r.left + window.scrollX, y: r.top + window.scrollY, width: r.width, height: r.height });
@@ -1054,7 +1054,7 @@ mod tests {
             assert!(SHOT_RECTS_JS.contains(&format!("{key}:")), "SHOT_RECTS_JS lacks {key}");
         }
         assert!(SHOT_RECTS_JS.contains(
-            "nav.page-toc, section.now-card, section.quick-info, section.day, section.booking-summary, section.plan-documents, details.weather-overview, details.meal-overview"
+            "nav.page-toc, section.now-card, section.quick-info, section.day, section.booking-summary, section.plan-documents, details.weather-overview, details.meal-overview, details.trip-outline, div.plan-maps"
         ));
         assert!(serde_json::from_value::<Vec<ShotRect>>(serde_json::json!([{"x": 0, "y": 1, "width": 2}])).is_err());
     }
@@ -1084,6 +1084,8 @@ mod tests {
             "section.quick-info",
             "details.weather-overview",
             "details.meal-overview",
+            "details.trip-outline",
+            "div.plan-maps",
             "section.day",
         ] {
             assert!(SHOT_RECTS_JS.contains(s), "{s}: {SHOT_RECTS_JS}");

@@ -312,6 +312,92 @@ fn weather_strip(day: &Day, clothing_tips: &[ClothingTip], lang: &str) -> String
 /// the `data-block` key the collapse-memory script stores their state under.
 pub const BLOCK_WEATHER: &str = "sec-weather";
 pub const BLOCK_MEALS: &str = "sec-meals";
+/// The 行程總綱 block (same id / `data-block` rule as the overviews).
+pub const BLOCK_OUTLINE: &str = "sec-outline";
+
+/// Display width of an outline activity name, in characters.
+const OUTLINE_NAME_MAX_CHARS: usize = 40;
+
+/// A bilingual 「中文｜English」 title (the part after the pipe has no CJK) in
+/// the page's language; any other title stays whole (unescaped).
+pub(crate) fn bilingual_half<'a>(title: &'a str, lang: &str) -> &'a str {
+    let is_cjk = |c: char| matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}');
+    let title = title.trim();
+    match title.split_once('｜') {
+        Some((zh, en)) if !en.trim().is_empty() && !en.chars().any(is_cjk) => {
+            if lang == "zh" { zh.trim() } else { en.trim() }
+        }
+        _ => title,
+    }
+}
+
+/// The short name of an activity for the outline (unescaped); long names are cut.
+fn outline_name(title: &str, lang: &str) -> String {
+    let name = bilingual_half(title, lang);
+    if name.chars().count() <= OUTLINE_NAME_MAX_CHARS {
+        name.to_string()
+    } else {
+        let cut: String = name.chars().take(OUTLINE_NAME_MAX_CHARS).collect();
+        format!("{}\u{2026}", cut.trim_end())
+    }
+}
+
+/// The plan page's 行程總綱 / Trip outline (user request 2026-12-24): one row
+/// per main day — date (a link to the day card), the day's theme, and every
+/// activity of the day in itinerary order. A day with variants gets one row per
+/// option, labelled like the meal overview. Skipped activities are left out.
+/// No theme and no activity on any day → nothing at all.
+pub fn trip_outline(days: &[Day], lang: &str) -> String {
+    const DASH: &str = "\u{2014}";
+    let theme_label = esc(t("outlineTheme", lang));
+    let stops_label = esc(t("outlineStops", lang));
+    let mut rows = String::new();
+    let mut any = false;
+    for main in days.iter().filter(|d| d.variant_of.is_none()) {
+        let date = super::summary::date_with_weekday(&main.date, lang)
+            .unwrap_or_else(|| tf("dayLabel", lang, &[("day", &main.day_number.to_string())]));
+        for day in std::iter::once(main).chain(main.variants.iter()) {
+            let option = if main.variants.is_empty() { "" } else { super::day_option_name(day, lang) };
+            let label = if option.is_empty() {
+                date.clone()
+            } else {
+                tf("dateOption", lang, &[("date", &date), ("label", option)])
+            };
+            let target = if day.variant_of.is_none() {
+                day_block_id(day.day_number)
+            } else {
+                variant_block_id(day.day_number)
+            };
+            let theme = day_theme(day, lang);
+            let stops: Vec<String> = day
+                .sessions
+                .iter()
+                .flat_map(|s| &s.activities)
+                .filter(|a| a.record_status != "skipped" && !a.title.trim().is_empty())
+                .map(|a| format!("<li>{}</li>", esc(&outline_name(&a.title, lang))))
+                .collect();
+            any |= !theme.is_empty() || !stops.is_empty();
+            let theme = if theme.is_empty() { DASH.to_string() } else { esc(theme) };
+            let stops = if stops.is_empty() { DASH.to_string() } else { format!("<ul>{}</ul>", stops.concat()) };
+            rows.push_str(&format!(
+                "<tr><th scope=\"row\" class=\"ol-date\"><a href=\"#{target}\">{}</a></th>\
+                 <td class=\"ol-theme\" data-label=\"{theme_label}\">{theme}</td>\
+                 <td class=\"ol-stops\" data-label=\"{stops_label}\">{stops}</td></tr>",
+                esc(&label),
+            ));
+        }
+    }
+    if !any {
+        return String::new();
+    }
+    format!(
+        "<details class=\"trip-outline\" id=\"{BLOCK_OUTLINE}\" data-block=\"{BLOCK_OUTLINE}\" open><summary><h2>{}</h2></summary>\
+         <table class=\"outline-table\"><thead><tr><th scope=\"col\">{}</th><th scope=\"col\">{theme_label}</th>\
+         <th scope=\"col\">{stops_label}</th></tr></thead><tbody>{rows}</tbody></table></details>",
+        esc(t("tripOutline", lang)),
+        esc(t("wxDate", lang)),
+    )
+}
 
 /// The id (TOC target + `data-block` key) of a main day card.
 pub fn day_block_id(day_number: i64) -> String {
@@ -2115,6 +2201,62 @@ mod tests {
             assert_eq!(meal_overview(&[], lang), "", "{lang}");
             assert_eq!(meal_overview(&days(), lang), "", "{lang}");
         }
+    }
+
+    // ---- trip outline (行程總綱) ----
+    #[test]
+    fn trip_outline_lists_theme_and_stops_per_day_in_the_page_language() {
+        let act = |title: &str, status: &str| crate::model::Activity {
+            title: title.into(),
+            record_status: status.into(),
+            ..Default::default()
+        };
+        let day = Day {
+            day_number: 2,
+            date: "2026-11-14".into(),
+            theme: "Inari <only>".into(),
+            theme_zh: "只去伏見稻荷".into(),
+            sessions: vec![crate::model::Session {
+                session_type: "morning".into(),
+                activities: vec![
+                    act("伏見稻荷大社｜Fushimi Inari", ""),
+                    act("金山老街｜台2線海岸線", ""),
+                    act("沒去的｜Not visited", "skipped"),
+                ],
+                ..Default::default()
+            }],
+            variants: vec![],
+            ..Default::default()
+        };
+        let zh = trip_outline(std::slice::from_ref(&day), "zh");
+        assert!(zh.contains("<a href=\"#day-2\">11/14（六）</a>"), "{zh}");
+        assert!(zh.contains(">只去伏見稻荷</td>"), "{zh}");
+        assert!(zh.contains("<ul><li>伏見稻荷大社</li><li>金山老街｜台2線海岸線</li></ul>"), "{zh}");
+        let en = trip_outline(&[day], "en");
+        assert!(en.contains("Inari &lt;only&gt;") && en.contains("<li>Fushimi Inari</li>"), "{en}");
+        assert!(!en.contains("行程總綱") && !en.contains("Not visited"), "{en}");
+        assert_eq!(trip_outline(&[Day { day_number: 1, ..Default::default() }], "zh"), "");
+    }
+
+    #[test]
+    fn trip_outline_gives_each_variant_its_own_row_and_link() {
+        let day = Day {
+            day_number: 3,
+            date: "2026-11-15".into(),
+            theme_zh: "雨天".into(),
+            variant_label_zh: "雨天方案".into(),
+            variants: vec![Day {
+                day_number: 4,
+                variant_of: Some(3),
+                theme_zh: "晴天".into(),
+                variant_label_zh: "晴天方案".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let html = trip_outline(&[day], "zh");
+        assert!(html.contains("<a href=\"#day-3\">11/15（日）· 雨天方案</a>"), "{html}");
+        assert!(html.contains("<a href=\"#variant-4\">11/15（日）· 晴天方案</a>"), "{html}");
     }
 
     // ---- packing summary (要帶的衣物) ----

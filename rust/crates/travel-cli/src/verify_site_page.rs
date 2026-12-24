@@ -1042,11 +1042,18 @@ pub(crate) fn legend_check(fig: &MapFigure, rows: &[LegendRow]) -> Check {
         );
     }
     for (i, (li, row)) in shown.iter().zip(&expected).enumerate() {
-        let number = row.pin_no.unwrap_or(row.seq).to_string();
+        // The worker shows a day-less stay (pin_no 0) as "H", like the PNG, and
+        // one half of a bilingual 「中文｜English」 label.
+        let number = match row.pin_no.unwrap_or(row.seq) {
+            0 => "H".to_string(),
+            n => n.to_string(),
+        };
         let name = row.label.clone().unwrap_or_default();
+        let name_ok = li.name == name.trim()
+            || name.split_once('｜').is_some_and(|(a, b)| li.name == a.trim() || li.name == b.trim());
         let want = row.lat.zip(row.lon);
         let got = li.href.as_deref().and_then(link_coords);
-        if li.number != number || li.name != name || want.is_none() || got != want {
+        if li.number != number || !name_ok || want.is_none() || got != want {
             return Check::fail(
                 format!(
                     "row {}: page {} vs map_legend_stops seq {} {}",
@@ -1973,9 +1980,9 @@ mod tests {
     #[test]
     fn grouped_legend_is_compared_in_the_worker_render_order() {
         // As render/map.rs map_legend_html draws plan.png: day blocks in first
-        // appearance order, pin numbers restart per day, then day-less rows.
+        // appearance order, then day-less rows.
         let legend = "<div class=\"map-legend-days\">\
-            <div class=\"map-legend-day\"><div class=\"leg-day\"><span class=\"leg-swatch\" style=\"background:#e6194b\"></span>第 1 天</div>\
+            <div class=\"map-legend-day\"><div class=\"leg-day\">第 1 天</div>\
             <ol class=\"map-legend\"><li><span class=\"leg-num\">1</span><a href=\"https://www.google.com/maps?q=35.01,135\" target=\"_blank\" rel=\"noopener\">金閣寺</a></li>\
             <li><span class=\"leg-num\">2</span><a href=\"https://www.google.com/maps?q=35.03,135\" target=\"_blank\" rel=\"noopener\">清水寺</a></li></ol></div>\
             <div class=\"map-legend-day\"><div class=\"leg-day\">第 2 天</div>\

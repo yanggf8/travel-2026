@@ -239,6 +239,8 @@ pub(crate) struct MapSource {
     skipped_pois: Vec<(i64, f64, f64)>,
     /// Non-skipped activities with their own coordinates, in itinerary order.
     act_pins: Vec<ActPin>,
+    /// Days with a non-skipped activity that has no coordinates of its own.
+    unlocated_days: HashSet<i64>,
     dest_pois: Vec<PoiRow>,
     hotel_names: Vec<String>,
     flights: Vec<FlightRow>,
@@ -285,6 +287,7 @@ impl MapSource {
                 v
             },
             act_pins: query_activity_pins(read, plan_id, dest).await?,
+            unlocated_days: query_unlocated_days(read, plan_id, dest).await?,
             dest_pois: query_destination_pois(read, dest).await?,
             hotel_names: query_hotel_names(read, plan_id, dest).await?,
             flights: query_flight_rows(read, plan_id, dest).await?,
@@ -722,6 +725,8 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
     };
     let mut gate = HubGate::new(src.hub);
     let mut day_points = HashMap::<i64, Vec<Point>>::new();
+    // Each day's activity places by coordinate key → the activity's name.
+    let mut day_sights = HashMap::<i64, HashMap<String, String>>::new();
     let mut day_misses = HashMap::<i64, Vec<String>>::new();
     let mut day_off_area = HashMap::<i64, Vec<OffAreaStop>>::new();
     let mut day_away = HashMap::<i64, Vec<Point>>::new();
@@ -912,9 +917,15 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
         // road line. A pin within ACTIVITY_PIN_DEDUPE_M of anything already on the day's
         // map reuses that point instead of adding a second marker.
         for ap in src.act_pins.iter().filter(|a| a.day == *day) {
-            if activity_pin_is_duplicate(&points, ap.lat, ap.lon) {
+            if let Some(p) = activity_pin_duplicate(&points, ap.lat, ap.lon) {
+                day_sights
+                    .entry(*day)
+                    .or_default()
+                    .entry(coord_key(p.lat, p.lon))
+                    .or_insert_with(|| ap.label.clone());
                 continue;
             }
+            day_sights.entry(*day).or_default().insert(coord_key(ap.lat, ap.lon), ap.label.clone());
             if let Some(point) = gate.point(
                 ap.label.clone(),
                 (ap.lat, ap.lon),
@@ -1144,7 +1155,31 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
         }
     }
     let has_airport = logistics.iter().any(|p| p.kind == Kind::Airport);
-    let mut plan_points = all_sightseeing.clone();
+    // The overview pins places to visit, not the stations on the way: on a day
+    // whose every activity has its own coordinates, only those activities are
+    // pinned, under their own names (the route lines stay). A day with any
+    // unlocated activity keeps all its route stops — one of them may be it.
+    let sights_of = |p: &Point| {
+        p.day
+            .map(i64::from)
+            .filter(|d| !src.unlocated_days.contains(d))
+            .and_then(|d| day_sights.get(&d))
+    };
+    let pinned_days: HashSet<Option<u32>> = all_sightseeing
+        .iter()
+        .filter(|p| sights_of(p).is_some_and(|s| s.contains_key(&coord_key(p.lat, p.lon))))
+        .map(|p| p.day)
+        .collect();
+    let mut plan_points: Vec<Point> = all_sightseeing
+        .iter()
+        .filter_map(|p| {
+            if !pinned_days.contains(&p.day) {
+                return Some(p.clone());
+            }
+            let label = sights_of(p)?.get(&coord_key(p.lat, p.lon))?;
+            Some(Point { label: label.clone(), ..p.clone() })
+        })
+        .collect();
     if !has_airport {
         for p in logistics.iter().filter(|p| p.kind == Kind::Hotel) {
             if let Some(existing) = plan_points
@@ -1574,24 +1609,23 @@ fn pin_color(kind: MapKind, p: &Point) -> [u8; 3] {
     }
 }
 
-/// The number drawn on each pin. A multi-day map (MapKind::Plan) numbers each
-/// day's pins from 1 — the day color tells the days apart — with day-less pins
-/// (a domestic stay) numbered as one more group; every other map numbers its
+/// The number drawn on each pin. A map that spans several days (MapKind::Plan)
+/// draws the DAY number: the overview answers "which day am I where", without
+/// relying on color alone (user request 2026-12-24); the order within a day is
+/// on that day's own map. A day-less pin there (a domestic stay) is
+/// [`STAY_PIN_NO`]. Every other map — a one-day inset included — numbers its
 /// pins 1..N in order.
 fn pin_numbers(kind: MapKind, points: &[Point]) -> Vec<usize> {
-    if !matches!(kind, MapKind::Plan) {
+    let days: HashSet<u32> = points.iter().filter_map(|p| p.day).collect();
+    if !matches!(kind, MapKind::Plan) || days.len() < 2 {
         return (1..=points.len()).collect();
     }
-    let mut next = HashMap::<Option<u32>, usize>::new();
-    points
-        .iter()
-        .map(|p| {
-            let n = next.entry(p.day).or_insert(0);
-            *n += 1;
-            *n
-        })
-        .collect()
+    points.iter().map(|p| p.day.map_or(STAY_PIN_NO, |d| d as usize)).collect()
 }
+
+/// `pin_no` of a day-less stay on a map numbered by day; drawn (and shown in
+/// the dashboard legend) as "H".
+const STAY_PIN_NO: usize = 0;
 
 fn map_kind_tag(kind: MapKind) -> &'static str {
     match kind {
@@ -1732,12 +1766,15 @@ fn render_png(
         }
     }
     for (idx, line) in route_xy.iter().enumerate() {
-        let color = routes[idx].color;
-        for pair in line.windows(2) {
-            let a = projection.point(pair[0]);
-            let b = projection.point(pair[1]);
-            raster.line(a, b, [255, 255, 255], 8, !routes[idx].routed);
-            raster.line(a, b, color, 4, !routes[idx].routed);
+        // The whole white casing first, then the whole colored core: drawn pair
+        // by pair, the casing of each short road segment buried the color of
+        // the one before it.
+        for (color, width) in [([255, 255, 255], 6), (routes[idx].color, 3)] {
+            for pair in line.windows(2) {
+                let a = projection.point(pair[0]);
+                let b = projection.point(pair[1]);
+                raster.line(a, b, color, width, !routes[idx].routed);
+            }
         }
     }
     // Only a single-day map chains its pins when no road line came back: a
@@ -2054,9 +2091,9 @@ fn coord_key(lat: f64, lon: f64) -> String {
 /// `leg_match_radius_m`, which scales with the leg length to match cached road legs.
 const ACTIVITY_PIN_DEDUPE_M: f64 = 120.0;
 
-/// True when a candidate activity pin duplicates something already on the day's map.
-fn activity_pin_is_duplicate(existing: &[Point], lat: f64, lon: f64) -> bool {
-    existing.iter().any(|p| {
+/// The point already on the day's map that a candidate activity pin duplicates.
+fn activity_pin_duplicate(existing: &[Point], lat: f64, lon: f64) -> Option<&Point> {
+    existing.iter().find(|p| {
         coord_key(p.lat, p.lon) == coord_key(lat, lon)
             || haversine_m((p.lat, p.lon), (lat, lon)) <= ACTIVITY_PIN_DEDUPE_M
     })
@@ -2085,7 +2122,7 @@ fn same_place(a: &Point, b: &Point) -> bool {
 
 /// Bumped whenever the renderer draws the SAME inputs differently, so the
 /// no-background reuse path cannot keep a PNG drawn by an older renderer.
-const RENDER_REV: &str = "pins-declutter+day-legend/3-activity-pins";
+const RENDER_REV: &str = "pins-declutter+day-legend/4-activity-pins+translucent-day-pins";
 /// Horizontal step per overview DAY legend entry: dot + "DAY NN" + gap.
 const PLAN_LEGEND_STEP: i32 = 62;
 /// Vertical step between wrapped overview legend rows.
@@ -2117,7 +2154,7 @@ pub(crate) fn text_ink(s: &str, scale: i32) -> usize {
 }
 
 /// Pin radius drawn by `Raster::pin` (white halo included).
-const PIN_RADIUS: i32 = 15;
+const PIN_RADIUS: i32 = 13;
 
 /// Overview DAY legend: one (label, color) per itinerary day with at least one
 /// pin (a sight, or an airport-day inset's terminal), in day order. Built from
@@ -2385,12 +2422,43 @@ impl Raster {
             }
         }
     }
+    /// Mix `c` into the pixel at `alpha` (0 = keep, 1 = replace).
+    fn blend(&mut self, x: i32, y: i32, c: [u8; 3], alpha: f64) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
+            return;
+        }
+        let i = (y as usize * self.w + x as usize) * 4;
+        for k in 0..3 {
+            let old = f64::from(self.pixels[i + k]);
+            self.pixels[i + k] = (old + (f64::from(c[k]) - old) * alpha.clamp(0.0, 1.0)).round() as u8;
+        }
+        self.pixels[i + 3] = 255;
+    }
+    /// A see-through pin: thin white halo, solid colored ring, a light tint the
+    /// map shows through, and a large dark number with a white edge.
     fn pin(&mut self, x: i32, y: i32, c: [u8; 3], n: usize) {
-        self.dot(x, y, PIN_RADIUS, [255, 255, 255]);
-        self.dot(x, y, PIN_RADIUS - 3, c);
-        let label = n.to_string();
-        let width = label.len() as i32 * 4 - 1;
-        self.text(x - width / 2, y - 2, &label, [255, 255, 255], 1);
+        const INK: [u8; 3] = [24, 34, 46];
+        let r = f64::from(PIN_RADIUS);
+        // Share of the pixel at distance `d` covered by a disc of `radius`.
+        let cover = |d: f64, radius: f64| (radius + 0.5 - d).clamp(0.0, 1.0);
+        for dy in -PIN_RADIUS - 1..=PIN_RADIUS + 1 {
+            for dx in -PIN_RADIUS - 1..=PIN_RADIUS + 1 {
+                let d = f64::from(dx * dx + dy * dy).sqrt();
+                let inner = cover(d, r - 4.0);
+                self.blend(x + dx, y + dy, [255, 255, 255], (cover(d, r) - cover(d, r - 1.0)) * 0.9);
+                self.blend(x + dx, y + dy, [255, 255, 255], inner * 0.45);
+                self.blend(x + dx, y + dy, c, inner * 0.18);
+                self.blend(x + dx, y + dy, c, cover(d, r - 1.0) - inner);
+            }
+        }
+        let label = if n == STAY_PIN_NO { "H".to_string() } else { n.to_string() };
+        let scale = if label.len() == 1 { 2 } else { 1 };
+        let width = (label.len() as i32 * GLYPH_ADVANCE - 1) * scale;
+        let (tx, ty) = (x - width / 2, y - GLYPH_HEIGHT * scale / 2);
+        for (ox, oy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            self.text(tx + ox, ty + oy, &label, [255, 255, 255], scale);
+        }
+        self.text(tx, ty, &label, INK, scale);
     }
     fn legend(&mut self, x: i32, y: i32, label: &str, c: [u8; 3]) {
         self.dot(x + 5, y + 5, 5, c);
@@ -3000,6 +3068,25 @@ async fn query_skipped_pois(c: &Connection, p: &str, d: &str) -> Result<Vec<(i64
     }
     Ok(v)
 }
+/// Days holding a non-skipped activity without its own coordinates: their
+/// overview pins stay the route stops (see `assemble_maps`).
+async fn query_unlocated_days(c: &Connection, p: &str, d: &str) -> Result<HashSet<i64>, String> {
+    let mut r = c
+        .query(
+            "SELECT DISTINCT day_number FROM activities \
+             WHERE plan_id=?1 AND destination=?2 AND (lat IS NULL OR lon IS NULL) \
+               AND (record_status IS NULL OR record_status <> 'skipped')",
+            params![p.to_string(), d.to_string()],
+        )
+        .await
+        .map_err(err("unlocated activities query"))?;
+    let mut v = HashSet::new();
+    while let Some(x) = r.next().await.map_err(err("unlocated activities read"))? {
+        v.insert(x.get(0).map_err(err("unlocated activities day"))?);
+    }
+    Ok(v)
+}
+
 /// Activities with their own coordinates, not skipped, in itinerary order.
 async fn query_activity_pins(c: &Connection, p: &str, d: &str) -> Result<Vec<ActPin>, String> {
     let mut r = c
@@ -4046,6 +4133,7 @@ mod tests {
             pois: Vec::new(),
             skipped_pois: Vec::new(),
             act_pins: Vec::new(),
+            unlocated_days: HashSet::new(),
             dest_pois: vec![
                 poi("kinkakuji", "Kinkakuji", KINKAKU.0, KINKAKU.1),
                 poi("kiyomizu", "Kiyomizu", KIYOMIZU.0, KIYOMIZU.1),
@@ -4595,7 +4683,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_day_maps_number_pins_per_day() {
+    async fn multi_day_maps_number_pins_by_day() {
         let maps = assembled(&fixture_with_airport_days(), &mut fake_net()).await;
         let numbered = |key: &str| {
             legend_of(&maps[key])
@@ -4603,27 +4691,27 @@ mod tests {
                 .map(|r| (r.seq, r.day_number, r.pin_no))
                 .collect::<Vec<_>>()
         };
-        // seq stays the unique row order; pin_no restarts at 1 on each day.
+        // seq stays the unique row order; pin_no is the day.
         assert_eq!(
             numbered("plan-airport.png"),
             [
                 (1, Some(1), 1),
-                (2, Some(1), 2),
-                (3, Some(1), 3),
-                (4, Some(1), 4),
-                (5, Some(3), 1),
-                (6, Some(3), 2)
+                (2, Some(1), 1),
+                (3, Some(1), 1),
+                (4, Some(1), 1),
+                (5, Some(3), 3),
+                (6, Some(3), 3)
             ]
         );
         // An airport day's city sights keep their day's numbers on the overview.
         assert_eq!(
             numbered("plan.png"),
-            [(1, Some(1), 1), (2, Some(1), 2), (3, Some(1), 3), (4, Some(2), 1)]
+            [(1, Some(1), 1), (2, Some(1), 1), (3, Some(1), 1), (4, Some(2), 2)]
         );
         let plain = assembled(&fixture_source("Kiyomizu"), &mut fake_net()).await;
         assert_eq!(
             legend_of(&plain["plan.png"]).iter().map(|r| (r.day_number, r.pin_no)).collect::<Vec<_>>(),
-            [(Some(1), 1), (Some(1), 2), (Some(2), 1)]
+            [(Some(1), 1), (Some(1), 1), (Some(2), 2)]
         );
         // A day map is per-day already: 1..N, and no day heading — it sits in
         // its day's section (the away map likewise).
@@ -4654,7 +4742,7 @@ mod tests {
         let rows = legend_rows(MapKind::Plan, &points);
         assert_eq!(
             rows.iter().map(|r| (r.seq, r.day_number, r.pin_no)).collect::<Vec<_>>(),
-            [(1, Some(1), 1), (2, Some(1), 2), (3, Some(2), 1)]
+            [(1, Some(1), 1), (2, Some(1), 1), (3, Some(2), 2)]
         );
         assert_eq!(rows[0].label, "35,135");
         // On a multi-day map the airport pin wears its day's color.
@@ -4667,8 +4755,8 @@ mod tests {
         let projection = map_projection(&points, &[]);
         for (p, row) in points.iter().zip(&rows) {
             let (x, y) = projection.point(mercator(p.lat, p.lon));
-            // Inside the pin's fill, above its white number.
-            let i = (((y - 8) * WIDTH as i32 + x) * 4) as usize;
+            // On the pin's solid ring, above its see-through middle.
+            let i = (((y - 11) * WIDTH as i32 + x) * 4) as usize;
             assert_eq!(hex_color([rgba[i], rgba[i + 1], rgba[i + 2]]), row.color, "{row:?}");
         }
 
@@ -4685,7 +4773,7 @@ mod tests {
     }
 
     #[test]
-    fn pin_numbers_count_day_less_pins_as_their_own_group() {
+    fn pin_numbers_are_day_numbers_only_when_a_map_spans_days() {
         // Domestic overview: the merged stay has no day.
         let pts = [
             pt(KINKAKU, Kind::Sightseeing, Some(1)),
@@ -4693,7 +4781,10 @@ mod tests {
             pt(INARI, Kind::Sightseeing, Some(2)),
             pt(KIYOMIZU, Kind::Sightseeing, Some(1)),
         ];
-        assert_eq!(pin_numbers(MapKind::Plan, &pts), [1, 1, 1, 2]);
+        assert_eq!(pin_numbers(MapKind::Plan, &pts), [1, STAY_PIN_NO, 2, 1]);
+        // A one-day inset (a day trip) has no days to tell apart: visiting order.
+        let trip = [pt(KINKAKU, Kind::Sightseeing, Some(4)), pt(INARI, Kind::Sightseeing, Some(4))];
+        assert_eq!(pin_numbers(MapKind::Plan, &trip), [1, 2]);
         assert_eq!(pin_numbers(MapKind::Day, &pts), [1, 2, 3, 4]);
     }
 
@@ -5901,6 +5992,26 @@ mod tests {
         assert!(routes.is_empty(), "two pins and no route segment draw no line");
         let nos: Vec<i64> = legend_of(&maps["day-1.png"]).iter().map(|r| r.pin_no).collect();
         assert_eq!(nos, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn overview_pins_activities_not_stations_when_every_activity_is_located() {
+        let mut src = fixture_source("Kiyomizu");
+        // One activity stands on a route stop, one is elsewhere.
+        let away = north(KINKAKU, 2_000.0);
+        src.act_pins = vec![act(1, "金閣寺參拜", north(KINKAKU, 50.0)), act(1, "川岩", away)];
+        let labels = |m: &HashMap<String, PlannedMap>, key: &str, day: i64| {
+            legend_of(&m[key]).into_iter().filter(|r| r.day_number == Some(day)).map(|r| r.label).collect::<Vec<_>>()
+        };
+        let maps = assembled(&src, &mut fake_net()).await;
+        assert_eq!(labels(&maps, "plan.png", 1), ["金閣寺參拜", "川岩"]);
+        // A day without activity pins keeps its route stops; the day map keeps all.
+        assert_eq!(labels(&maps, "plan.png", 2).len(), 1);
+        assert_eq!(day_map(&maps, "day-1.png").0.len(), 3);
+        // One activity nobody has located: a route stop may be it, so all stay.
+        src.unlocated_days.insert(1);
+        let maps = assembled(&src, &mut fake_net()).await;
+        assert_eq!(labels(&maps, "plan.png", 1).len(), 3);
     }
 
     #[tokio::test]

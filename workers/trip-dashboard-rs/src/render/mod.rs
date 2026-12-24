@@ -102,11 +102,13 @@ pub fn render_plan(
 
 /// Render a full plan page at `clock` (destination-local now, or the `?at=` pin).
 ///
-/// Page order (user request 2026-11-12 — mid-trip on a phone the reader could
-/// not find things): 目錄 (+ search) → 現在・接下來 (during the trip only) →
-/// 常用資訊 → pending-booking alerts → the day cards → the reference group:
-/// plan maps, companion options, 預訂總表, 文件, 天氣總覽, 用餐總覽, meal
-/// alerts, transit cheat-sheet.
+/// Page order. Outside the trip (user request 2026-12-24 — the trip-wide view
+/// was lost at the end): 目錄 (+ search) → 行程總綱 → plan maps (景點總覽) →
+/// 預訂總表 → 常用資訊 → pending-booking alerts → the day cards → companion
+/// options, 文件, 天氣總覽, 用餐總覽, meal alerts, transit cheat-sheet.
+/// During the trip (user request 2026-11-12 — mid-trip on a phone the reader
+/// could not find things): 目錄 → 現在・接下來 → 常用資訊 → alerts → the day
+/// cards → 行程總綱, plan maps, companion options, 預訂總表, then the rest.
 ///
 /// "During the trip" = the clock's date is a main day's date. Then today's
 /// day card is served open (and `data-today`), every other day collapsed.
@@ -165,6 +167,55 @@ pub fn render_plan_at_with_notes(
     // front so the 目錄 knows whether they render.
     let weather = day::weather_overview(&plan.days, &plan.clothing_tips, lang);
     let meals = day::meal_overview(&plan.days, lang);
+    let outline = day::trip_outline(&plan.days, lang);
+    let booking = summary::booking_summary(plan, lang, token);
+    let mut maps = format!("<div class=\"plan-maps\" id=\"{BLOCK_MAPS}\">");
+    // Plan overview map ABOVE the booking summary (its own frame, never inside
+    // the summary's dashed box) — user visibility request.
+    maps.push_str(&map::plan_map_slot(
+        &plan.plan_id,
+        map_status.plan.as_deref(),
+        lang,
+        map_status.legend_for("plan.png"),
+    ));
+    // The logistics map only exists where the trip has an airport segment
+    // (flights). A DOMESTIC self-drive plan has none — rendering the slot
+    // anyway just showed a 地圖尚未產生 placeholder that wasted vertical
+    // space (user request 2026-09-28). With flights it renders as a compact
+    // inset (崁入小圖) instead of a second full-size map.
+    // Supplementary insets sit side by side under the overview: the far-off
+    // day-trip map and the arrival/departure-day map (each only when one
+    // exists), then the hotel/airport map.
+    let show_logistics = map_status.plan_logistics.is_some() || !plan.flights.is_empty();
+    if map_status.plan_excursion.is_some() || map_status.plan_airport.is_some() || show_logistics {
+        maps.push_str("<div class=\"map-insets\">");
+        if let Some(v) = map_status.plan_excursion.as_deref() {
+            maps.push_str(&map::plan_excursion_map_slot(
+                &plan.plan_id,
+                v,
+                lang,
+                map_status.legend_for("plan-excursion.png"),
+            ));
+        }
+        if let Some(v) = map_status.plan_airport.as_deref() {
+            maps.push_str(&map::plan_airport_map_slot(
+                &plan.plan_id,
+                v,
+                lang,
+                map_status.legend_for("plan-airport.png"),
+            ));
+        }
+        if show_logistics {
+            maps.push_str(&map::plan_logistics_map_slot(
+                &plan.plan_id,
+                map_status.plan_logistics.as_deref(),
+                lang,
+                map_status.legend_for("plan-logistics.png"),
+            ));
+        }
+        maps.push_str("</div>");
+    }
+    maps.push_str("</div>");
     // 目錄 at the very top of the page (user request 2026-11-11: the page is very
     // long on a phone): links to the blocks that actually rendered, plus
     // collapse/expand-all and the search box.
@@ -174,11 +225,19 @@ pub fn render_plan_at_with_notes(
         &TocBlocks {
             now: !now_card.is_empty(),
             quick: !quick.is_empty(),
+            outline: !outline.is_empty(),
             weather: !weather.is_empty(),
             meals: !meals.is_empty(),
             today: today.map(|d| d.day_number),
         },
     ));
+    // Outside the trip the reader is planning: the whole trip first (user
+    // request 2026-12-24). During it, today's plan leads (2026-11-12).
+    if today.is_none() {
+        body.push_str(&outline);
+        body.push_str(&maps);
+        body.push_str(&booking);
+    }
     body.push_str(&now_card);
     body.push_str(&quick);
     // Non-meal pending-booking alerts before the day cards (actionable).
@@ -212,53 +271,16 @@ pub fn render_plan_at_with_notes(
     // Meal pending-booking alerts right after the day cards (mirror render.ts:1393).
     body.push_str(&alerts::render_pending_alerts(plan, lang, true));
     // ---- Reference group ----
-    // Plan overview map ABOVE the booking summary (its own frame, never inside
-    // the summary's dashed box) — user visibility request.
-    body.push_str(&map::plan_map_slot(
-        &plan.plan_id,
-        map_status.plan.as_deref(),
-        lang,
-        map_status.legend_for("plan.png"),
-    ));
-    body.push_str(&render_companion_options(plan, lang));
-    // The logistics map only exists where the trip has an airport segment
-    // (flights). A DOMESTIC self-drive plan has none — rendering the slot
-    // anyway just showed a 地圖尚未產生 placeholder that wasted vertical
-    // space (user request 2026-09-28). With flights it renders as a compact
-    // inset (崁入小圖) instead of a second full-size map.
-    // Supplementary insets sit side by side under the overview: the far-off
-    // day-trip map and the arrival/departure-day map (each only when one
-    // exists), then the hotel/airport map.
-    let show_logistics = map_status.plan_logistics.is_some() || !plan.flights.is_empty();
-    if map_status.plan_excursion.is_some() || map_status.plan_airport.is_some() || show_logistics {
-        body.push_str("<div class=\"map-insets\">");
-        if let Some(v) = map_status.plan_excursion.as_deref() {
-            body.push_str(&map::plan_excursion_map_slot(
-                &plan.plan_id,
-                v,
-                lang,
-                map_status.legend_for("plan-excursion.png"),
-            ));
-        }
-        if let Some(v) = map_status.plan_airport.as_deref() {
-            body.push_str(&map::plan_airport_map_slot(
-                &plan.plan_id,
-                v,
-                lang,
-                map_status.legend_for("plan-airport.png"),
-            ));
-        }
-        if show_logistics {
-            body.push_str(&map::plan_logistics_map_slot(
-                &plan.plan_id,
-                map_status.plan_logistics.as_deref(),
-                lang,
-                map_status.legend_for("plan-logistics.png"),
-            ));
-        }
-        body.push_str("</div>");
+    // During the trip the trip-wide blocks sit here, below today's plan;
+    // otherwise they already led the page.
+    if today.is_some() {
+        body.push_str(&outline);
+        body.push_str(&maps);
     }
-    body.push_str(&summary::booking_summary(plan, lang, token));
+    body.push_str(&render_companion_options(plan, lang));
+    if today.is_some() {
+        body.push_str(&booking);
+    }
     body.push_str(&summary::documents_block(plan, lang, token));
     body.push_str(&weather);
     body.push_str(&meals);
@@ -275,22 +297,26 @@ pub fn render_plan_at_with_notes(
     )
 }
 
+/// The id of the plan-wide maps (景點總覽 + insets), a TOC target.
+const BLOCK_MAPS: &str = "sec-maps";
+
 /// Which optional blocks rendered (the 目錄 lists only those) and which main
 /// day is today (during the trip).
 struct TocBlocks {
     now: bool,
     quick: bool,
+    outline: bool,
     weather: bool,
     meals: bool,
     today: Option<i64>,
 }
 
 /// The plan page's 目錄 / Contents: plain fragment links (no JS needed) to each
-/// rendered block, in page order — 現在・接下來 and 常用資訊 (when they
-/// rendered), one chip per main day card (today's marked 今天 during the trip;
-/// variants live inside their day, no entry of their own), then the reference
-/// group: booking summary, documents, weather + meal overviews (each only when
-/// it rendered). The collapse-all / expand-all buttons and the search box are
+/// rendered block, in page order (see [`render_plan_at`]) — the trip-wide
+/// blocks (行程總綱, 景點總覽, 預訂總表; after the day cards during the trip),
+/// 現在・接下來 and 常用資訊, one chip per main day card (today's marked 今天
+/// during the trip; variants have no entry), documents, weather + meal
+/// overviews (each only when it rendered). The collapse-all / expand-all buttons and the search box are
 /// served `hidden` and un-hidden by [`BLOCK_MEMORY_SCRIPT`], so a no-JS page
 /// never shows a dead control. The floating ↑ link (pure CSS position:fixed)
 /// jumps back here from anywhere.
@@ -314,6 +340,16 @@ fn page_toc(plan: &Plan, lang: &str, blocks: &TocBlocks) -> String {
     let link = |h: &mut String, id: &str, label: &str| {
         h.push_str(&format!("<li><a href=\"#{id}\">{}</a></li>", esc(label)));
     };
+    let trip_wide = |h: &mut String| {
+        if blocks.outline {
+            link(h, day::BLOCK_OUTLINE, t("tripOutline", lang));
+        }
+        link(h, BLOCK_MAPS, t("tripOverview", lang));
+        link(h, summary::BLOCK_SUMMARY, t("bookingSummary", lang));
+    };
+    if blocks.today.is_none() {
+        trip_wide(&mut h);
+    }
     if blocks.now {
         link(&mut h, now::BLOCK_NOW, t("nowToc", lang));
     }
@@ -344,7 +380,9 @@ fn page_toc(plan: &Plan, lang: &str, blocks: &TocBlocks) -> String {
             esc(&heading),
         ));
     }
-    link(&mut h, summary::BLOCK_SUMMARY, t("bookingSummary", lang));
+    if blocks.today.is_some() {
+        trip_wide(&mut h);
+    }
     if !plan.documents.is_empty() {
         link(&mut h, summary::BLOCK_DOCS, t("ticketsVouchers", lang));
     }
@@ -1081,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn render_plan_puts_weather_overview_after_day_cards_and_summary() {
+    fn render_plan_puts_summary_before_and_weather_overview_after_day_cards() {
         use crate::model::{Day, Plan};
         let plan = Plan {
             plan_id: "kyoto-nov-2026".into(),
@@ -1103,7 +1141,7 @@ mod tests {
             .find("<details class=\"weather-overview\" id=\"sec-weather\" data-block=\"sec-weather\" open>")
             .expect("weather overview");
         let day_card = html.find("<section class=\"day ").expect("day card");
-        assert!(day_card < summary && summary < overview, "{html}");
+        assert!(summary < day_card && day_card < overview, "{html}");
         assert!(html.contains("<td class=\"wx-desc\">\u{2600}\u{FE0F} 晴</td>"), "{html}");
 
         // No weather on any day → no overview block at all.
@@ -1168,7 +1206,7 @@ mod tests {
         let summary = html.find("<section class=\"booking-summary").expect("summary");
         let meals = html.find("<details class=\"meal-overview\" id=\"sec-meals\"").expect("meal overview");
         let day_card = html.find("<section class=\"day ").expect("day card");
-        assert!(day_card < summary && summary < meals, "{html}");
+        assert!(summary < day_card && day_card < meals, "{html}");
         assert!(html.contains("<h2>Meal overview</h2>"), "{html}");
 
         // No meals on any day → no meal overview block at all.
@@ -1259,7 +1297,7 @@ mod tests {
         assert!(toc < summary && summary < weather, "{html}");
         let nav = &html[toc..html[toc..].find("</nav>").unwrap() + toc];
         let hrefs: Vec<&str> = nav.split("href=\"#").skip(1).map(|s| s.split('"').next().unwrap()).collect();
-        assert_eq!(hrefs, ["day-1", "day-2", "sec-summary", "sec-docs", "sec-weather", "sec-meals"], "{nav}");
+        assert_eq!(hrefs, ["sec-outline", "sec-maps", "sec-summary", "day-1", "day-2", "sec-docs", "sec-weather", "sec-meals"], "{nav}");
         // The TOC is in page order.
         let mut last = 0;
         for id in &hrefs {
@@ -1320,7 +1358,7 @@ mod tests {
         let hrefs: Vec<&str> = nav.split("href=\"#").skip(1).map(|s| s.split('"').next().unwrap()).collect();
         assert_eq!(
             hrefs,
-            ["sec-now", "sec-quick", "day-1", "day-2", "sec-summary", "sec-docs", "sec-weather", "sec-meals"],
+            ["sec-now", "sec-quick", "day-1", "day-2", "sec-outline", "sec-maps", "sec-summary", "sec-docs", "sec-weather", "sec-meals"],
             "{nav}"
         );
         let mut last = 0;
@@ -1414,7 +1452,7 @@ mod tests {
         let toc = html.find("<nav class=\"page-toc\"").expect("toc");
         let nav = &html[toc..html[toc..].find("</nav>").unwrap() + toc];
         let hrefs: Vec<&str> = nav.split("href=\"#").skip(1).map(|s| s.split('"').next().unwrap()).collect();
-        assert_eq!(hrefs, ["day-1", "sec-summary"], "{nav}");
+        assert_eq!(hrefs, ["sec-maps", "sec-summary", "day-1"], "{nav}");
         // No date → the chip is just the day label; no theme → no theme span.
         assert!(nav.contains("<span class=\"toc-day-n\">第 1 天</span></a>"), "{nav}");
         assert!(!nav.contains("toc-day-theme"), "{nav}");
@@ -1436,10 +1474,11 @@ mod tests {
         }
         assert!(html.contains("<details class=\"weather-overview\" id=\"sec-weather\" data-block=\"sec-weather\" open><summary><h2>"), "{html}");
         assert!(html.contains("<details class=\"meal-overview\" id=\"sec-meals\" data-block=\"sec-meals\" open><summary><h2>"), "{html}");
-        assert_eq!(html.matches("<details data-block=").count() + 2, html.matches(" data-block=\"").count(), "{html}");
+        assert!(html.contains("<details class=\"trip-outline\" id=\"sec-outline\" data-block=\"sec-outline\" open><summary><h2>"), "{html}");
+        assert_eq!(html.matches("<details data-block=").count() + 3, html.matches(" data-block=\"").count(), "{html}");
         // No clock → no now card, no collapsed day, no today marker.
         assert!(!html.contains("id=\"sec-now\"") && !html.contains(" data-today open"), "{html}");
-        assert_eq!(html.matches(" data-block=\"").count(), 6, "{html}");
+        assert_eq!(html.matches(" data-block=\"").count(), 7, "{html}");
         // The variant stays collapsed and is not itself a data-block.
         assert!(html.contains("<details class=\"day-variant\" id=\"variant-3\" data-variant-of=\"1\" data-variant-day=\"3\"><summary"), "{html}");
     }
