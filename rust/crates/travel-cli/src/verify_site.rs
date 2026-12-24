@@ -579,6 +579,14 @@ async fn viewer_page_checks(
     };
     let legends = read_legend_rows(conn, plan).await?;
     let destination = crate::cascade::common::resolve_active_destination(conn, plan, None).await?;
+    // The ZH page shows a stop's Chinese name where one is stored.
+    let place_names = travel_db::repo::place_names::load(conn, &destination).await?;
+    let mut legends_zh = legends.clone();
+    for row in legends_zh.values_mut().flatten() {
+        if let Some(zh) = row.label.as_ref().and_then(|l| place_names.get(l)) {
+            row.label = Some(zh.clone());
+        }
+    }
     let fit = crate::fit_view::load(conn, plan, &destination).await?;
     let base = Url::parse(&format!("https://{host}/")).map_err(|e| format!("dashboard host {host:?}: {e}"))?;
     // Pin the dashboard clock outside the trip window (the day before the first
@@ -646,7 +654,8 @@ async fn viewer_page_checks(
         }
         for fig in &doc.figures {
             let Some(key) = fig.key.as_deref() else { continue };
-            let rows = legends.get(key).map(Vec::as_slice).unwrap_or(&[]);
+            let shown = if lang == Lang::Zh { &legends_zh } else { &legends };
+            let rows = shown.get(key).map(Vec::as_slice).unwrap_or(&[]);
             tally.emit(plan, "legend", &format!("{code}:{key}"), &page::legend_check(fig, rows));
             let Some(src) = fig.img_src.as_deref() else { continue };
             match page::img_src_check(&base, plan, key, src) {

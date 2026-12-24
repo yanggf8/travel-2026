@@ -1152,6 +1152,13 @@ CREATE TABLE product_type_inputs (
   PRIMARY KEY (product_type, input_name)
 );
 
+CREATE TABLE place_names_zh (
+  destination TEXT NOT NULL,
+  place TEXT NOT NULL,
+  name_zh TEXT NOT NULL,
+  PRIMARY KEY (destination, place)
+);
+
 CREATE TABLE product_types (code TEXT PRIMARY KEY, description TEXT);
 
 CREATE TABLE route_place_geocodes (

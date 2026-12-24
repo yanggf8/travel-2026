@@ -180,6 +180,10 @@ The trip dashboard is a Cloudflare Worker (`workers/trip-dashboard-rs/`, **Rust*
                                                    # Rename a POI title (localization: English seed → Chinese/Japanese).
                                                    # --segments also renames the day_route_segments endpoint labels equal to the
                                                    # OLD title of that destination (labels match POIs by exact title keys).
+./bin/travel set-place-name "<place>" (--zh "<中文>" | --clear) --dest <slug>
+                                                   # Chinese display name of a route stop ("Karasuma-Oike" → 烏丸御池站) in
+                                                   # place_names_zh. The ZH page shows it in map legends and route lines at
+                                                   # once (no re-snapshot); the stored label stays, geocoding is keyed on it.
 ./bin/travel set-place-geocode "<place>" --lat N --lon N (--dest <slug> | --context "<ctx>")
                                                    # Manually pin a segment place label Nominatim cannot resolve (e.g. a Chinese
                                                    # name in Japan). Writes the exact route_place_geocodes key snapshot-maps

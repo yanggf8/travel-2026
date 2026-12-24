@@ -33,6 +33,7 @@ mod scrape_parser;
 mod set_ota_catalog; // set-ota-source/coverage/region/workflow/url-param catalog mutations
 mod set_poi_coords; // set-poi-coords — geocode a destination_pois row (slug-keyed, no audit triad)
 mod set_poi_title; // set-poi-title — rename a destination_pois title (+ --segments labels; slug-keyed, no audit triad)
+mod set_place_name; // set-place-name — Chinese display name of a route stop (reference data, no audit triad)
 mod set_place_geocode; // set-place-geocode — manually pin a segment place label Nominatim can't resolve (cache row, no audit triad)
 mod weather_providers; // set-weather-provider / weather-providers — weather attribution reference data (global, no audit triad)
 mod set_clothing_tip; // set-clothing-tip — clothing_tips band for the dashboard weather line (global, no audit triad)
@@ -278,6 +279,9 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         [cmd, rest @ ..] if cmd == "set-poi-title" => {
             set_poi_title::run(rest).await
+        }
+        [cmd, rest @ ..] if cmd == "set-place-name" => {
+            set_place_name::run(rest).await
         }
         [cmd, rest @ ..] if cmd == "set-place-geocode" => {
             set_place_geocode::run(rest).await

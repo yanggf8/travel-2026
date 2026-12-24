@@ -9,6 +9,7 @@ pub mod destination_ref;
 pub mod flight_legs;
 pub mod freshness;
 pub mod geocodes;
+pub mod place_names;
 pub mod hotels;
 pub mod itinerary;
 pub mod notes;

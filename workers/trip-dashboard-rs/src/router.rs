@@ -304,7 +304,16 @@ pub async fn handle(mut req: Request, env: Env) -> Result<Response> {
             );
         }
         let mut plan = load_plan(&turso_url, &turso_token, slug).await?;
-        let map_status = check_map_status(&env, &turso_url, &turso_token, &plan.plan_id, &plan.days).await?;
+        let mut map_status = check_map_status(&env, &turso_url, &turso_token, &plan.plan_id, &plan.days).await?;
+        // The ZH page shows stops under their Chinese names. Display only: the
+        // stored labels are the geocoding keys and stay as they are.
+        if lang == "zh" {
+            let names = load_place_names(&turso_url, &turso_token, slug).await?;
+            model::localize_places(&mut plan.days, &names);
+            for stop in map_status.legends.values_mut().flatten() {
+                model::localize_place(&mut stop.label, &names);
+            }
+        }
         // Itinerary reference points for the candidate 位置小圖: the plan.png
         // legend stops (九份老街/野柳/金山/淡水 for jiufen). A stay's position
         // only means something relative to the trip's own places.
@@ -802,6 +811,23 @@ async fn load_map_legends(
         }
     }
     Ok(out)
+}
+
+/// `place_names_zh` of the plan's destination: stop label → Chinese name.
+/// `plan_id` is slug-validated like every other load_plan query.
+async fn load_place_names(turso_url: &str, turso_token: &str, plan_id: &str) -> Result<HashMap<String, String>> {
+    let sql = format!(
+        "SELECT place, name_zh FROM place_names_zh WHERE destination = {}",
+        dest_subquery(plan_id, "")
+    );
+    let rows = turso::pipeline(turso_url, turso_token, &[sql]).await?;
+    let text = |r: &turso::Row, k: &str| r.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    Ok(rows
+        .first()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((text(r, "place")?, text(r, "name_zh")?)))
+        .collect())
 }
 
 /// Decode one map_legend_stops row into (map_key, LegendStop). Returns None on

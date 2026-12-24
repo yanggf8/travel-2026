@@ -185,6 +185,24 @@ pub struct Day {
     pub landmarks: Vec<String>,
 }
 
+/// Swap a stop label for its Chinese name; a label without one stays.
+pub fn localize_place(label: &mut String, names: &std::collections::HashMap<String, String>) {
+    if let Some(zh) = names.get(label.as_str()) {
+        *label = zh.clone();
+    }
+}
+
+/// [`localize_place`] on every route line's two ends, variants included.
+pub fn localize_places(days: &mut [Day], names: &std::collections::HashMap<String, String>) {
+    for d in days {
+        for seg in &mut d.route_segments {
+            localize_place(&mut seg.from_place, names);
+            localize_place(&mut seg.to_place, names);
+        }
+        localize_places(&mut d.variants, names);
+    }
+}
+
 /// The canonical 4 sessions, in display order. This is what makes "noon" impossible to drop.
 pub const SESSION_ORDER: [&str; 4] = ["morning", "noon", "afternoon", "evening"];
 
@@ -1140,6 +1158,21 @@ fn is_meal_prefix(label: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn localize_places_renames_known_stops_only_variants_included() {
+        let seg = |a: &str, b: &str| RouteSegment { from_place: a.into(), to_place: b.into(), ..Default::default() };
+        let mut days = vec![Day {
+            route_segments: vec![seg("Kyoto", "Ohara")],
+            variants: vec![Day { route_segments: vec![seg("Ohara", "Kyoto")], ..Default::default() }],
+            ..Default::default()
+        }];
+        let names = [("Kyoto".to_string(), "京都站".to_string())].into_iter().collect();
+        localize_places(&mut days, &names);
+        assert_eq!(days[0].route_segments[0], seg("京都站", "Ohara"));
+        assert_eq!(days[0].variants[0].route_segments[0], seg("Ohara", "京都站"));
+    }
+
     fn row(pairs: &[(&str, Value)]) -> Row {
         pairs
             .iter()

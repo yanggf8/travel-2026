@@ -626,6 +626,19 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     )
     .await;
 
+    // 12c2. place_names_zh — Chinese display names of route stops, per
+    // destination (`travel set-place-name`); the ZH page swaps them in.
+    exec_lenient(
+        &conn,
+        r#"CREATE TABLE IF NOT EXISTS place_names_zh (
+  destination TEXT NOT NULL,
+  place TEXT NOT NULL,
+  name_zh TEXT NOT NULL,
+  PRIMARY KEY (destination, place)
+);"#,
+    )
+    .await;
+
     // 12d. route_place_geocodes — keyless-geocoding cache (Nominatim/OSM) for
     //      day_route_segments place names (hotel/airport/restaurant/mall/etc. that
     //      are NOT sightseeing destination_pois). Rust `travel snapshot-maps` resolves each
