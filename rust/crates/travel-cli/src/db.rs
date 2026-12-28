@@ -111,6 +111,11 @@ fn normalize_country(country_or_market: &str) -> String {
     }
 }
 
+/// URL and write token for a child process that writes to the same database (gwebcdb-ota).
+pub(crate) fn write_credential() -> Result<(String, String), String> {
+    resolve_travel_token(TokenTier::Write).map(|c| (c.url, c.token))
+}
+
 fn resolve_travel_token(tier: TokenTier) -> Result<turso_util::CachedCredential, String> {
     let cfg = travel_registry_config();
     let opts = || ResolveOpts {

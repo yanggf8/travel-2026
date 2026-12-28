@@ -60,6 +60,8 @@ User intent                          → Skill / Action
 "book this" / "select offer"         → ./bin/travel select-offer
 "agency fell through" / "取消選定報價"  → ./bin/travel clear-offer   (undo select-offer; then re-stamp provenance: set-flight <dir> --source / set-hotel --source)
 "booked elsewhere" / "已訂XX"          → set-flight/set-hotel ... --source booking:<agency>_<order>  + set-process-status p3|p4 booked
+"find FIT / 機加酒 / 自由行 deals"      → ./bin/travel fit read → fit save → fit compare  (all agencies registered with `fit set-source`, several departure dates at once; CLI.md → FIT search)
+"which flight / hotel / room, same trip on several dates" (東南, 燦星) → ./bin/travel fit options  (totals as the agency shows them, with the standing conditions applied)
 "which FIT offers to compare" / "FIT 比較放哪幾筆" → ./bin/travel set-fit-offer <offer-id> | --remove | --list   (+ set-fit-note for the reasons / criteria paragraph)
 "day trip squashes the overview map" / "一日遊另一張圖" → ./bin/travel set-day-excursion <day> on → snapshot-maps
 "swap two days" / "對調兩天"           → ./bin/travel swap-days A B  (moves routes + landmarks too) → snapshot-maps
@@ -106,6 +108,9 @@ URLs 404 / hit the wrong page.
 > "OTA scraping — end-to-end usage"**; per-source gate: `docs/plans/2026-06-24-ota-migration-chromeport.md`.
 > For sign-in OTAs the human logs in / settles 2FA in the WSLg Chrome window (session persists in
 > the `~/.local/share/gwebcdb/codex-browser` profile) or via gwebcdb's approval-gated `login_assist`.
+
+**FIT packages (機加酒) across agencies or dates: use `travel fit`** (CLI.md → "FIT search"), not the
+per-page flow below, which remains for flights, hotels, group tours and one-off URLs.
 
 OTA capture flow (run from `~/b/gwebcdb`; export `TURSO_URL`/`TURSO_TOKEN` from this repo's `.env`
 first — gwebcdb has no `.env` loader):

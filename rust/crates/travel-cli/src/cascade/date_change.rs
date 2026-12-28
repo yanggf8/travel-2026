@@ -12,7 +12,8 @@
 //
 // Writes (on the ACTIVE destination only):
 //   1. date_anchors              — UPDATE start_date / end_date / days
-//   1b. days.date                — shift every day so Day 1 = start_date
+//   1b. days.date                — shift every day so Day 1 = start_date; when the number
+//                                  of days changes, add/drop/renumber days (`Change`)
 //   2. cascade_dirty_flags       — flip dirty=1 for the 4 date-dependent
 //                                  processes: process_3_4_packages,
 //                                  process_3_transportation,
@@ -67,14 +68,83 @@ const DATE_DEPENDENT_DIRTY_TARGETS: &[&str] = &[
     "process_5_daily_itinerary",
 ];
 
-/// Execute the date-anchor change write for `set-dates`.
+/// Which itinerary days a new date range adds and drops, and the numbers the others get.
+/// Trip days are numbered 1..n in order, variants after them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Change {
+    /// Numbers of the new, empty trip days (new numbering).
+    pub added: Vec<i64>,
+    /// Trip days to delete, each with its variants (old numbering).
+    pub dropped: Vec<i64>,
+    /// (old, new) numbers of the days that keep their content but move.
+    pub moves: Vec<(i64, i64)>,
+    /// Trip days after the change.
+    pub total: i64,
+}
+
+impl Change {
+    pub fn is_none(&self) -> bool {
+        self.added.is_empty() && self.dropped.is_empty()
+    }
+
+    /// Day numbers whose map images would show another day afterwards.
+    pub fn reused_numbers(&self) -> Vec<i64> {
+        let mut out: Vec<i64> = self.moves.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        out.extend(&self.added);
+        out.extend(&self.dropped);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+fn day_type(rank: i64, total: i64) -> &'static str {
+    match rank {
+        1 => "arrival",
+        r if r == total => "departure",
+        _ => "full",
+    }
+}
+
+/// Write a `Change` to the itinerary tables: delete, renumber, insert, then date every day.
+async fn apply_days(
+    conn: &Connection,
+    plan_id: &str,
+    dest: &str,
+    start: &str,
+    change: &Change,
+    now_db: &str,
+) -> Result<(), String> {
+    use travel_db::repo::days;
+    let first = chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").map_err(|e| format!("{start}: {e}"))?;
+    let date = |rank: i64| (first + chrono::Duration::days(rank - 1)).to_string();
+    for main in &change.dropped {
+        for variant in days::variants_of(conn, plan_id, dest, *main).await? {
+            days::delete_day_content(conn, plan_id, dest, variant).await?;
+        }
+        days::delete_day_content(conn, plan_id, dest, *main).await?;
+    }
+    days::renumber(conn, plan_id, dest, &change.moves).await?;
+    for day in &change.added {
+        days::insert_main_day(conn, plan_id, dest, *day, &date(*day), day_type(*day, change.total), now_db)
+            .await?;
+    }
+    for day in 1..=change.total {
+        days::set_date_and_type(conn, plan_id, dest, day, &date(day), day_type(day, change.total), now_db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Execute the date-anchor change write for `set-dates`. The caller owns the transaction.
 ///
 /// `old_start` / `old_end` are the previous values read from
 /// `date_anchors` before the UPDATE. They populate the
 /// `from_dates` field in the event payload. `None` if there was no
 /// prior anchor.
 ///
-/// Returns the new `plans.version` (always `version_before + 1`).
+/// Returns how many itinerary days got a new date by a plain shift (0 when `change` adds or
+/// drops days: every day is dated anew then).
 #[allow(clippy::too_many_arguments)]
 pub async fn execute(
     conn: &Connection,
@@ -86,7 +156,8 @@ pub async fn execute(
     reason: Option<&str>,
     old_start: Option<&str>,
     old_end: Option<&str>,
-) -> Result<i64, String> {
+    change: &Change,
+) -> Result<u64, String> {
     let now_iso = now_rfc3339();
     let now_db = now_db_datetime();
 
@@ -114,14 +185,15 @@ pub async fn execute(
 
     // 2b. Keep the itinerary's own dates in step with the anchor: the dashboard,
     //     check-hours and the weather commands all read `days.date`.
-    let (moved, main_days) =
-        travel_db::repo::days::shift_to_start(conn, plan_id, active_dest, start, &now_db).await?;
-    if moved > 0 {
-        println!("   Moved {moved} itinerary day(s) to the new dates — recheck weekday closures and timetables");
-    }
-    if main_days > 0 && main_days != days {
-        println!("   ⚠ The itinerary has {main_days} day(s) but the new range has {days}: add or remove days");
-    }
+    let moved = if change.is_none() {
+        travel_db::repo::days::shift_to_start(conn, plan_id, active_dest, start, &now_db).await?.0
+    } else {
+        apply_days(conn, plan_id, active_dest, start, change, &now_db).await?;
+        // Activity booking keys embed the day number.
+        let trip_id = plan_id.replace('-', "_");
+        crate::sync_bookings::resync_plan_bookings(conn, plan_id, &trip_id).await?;
+        0
+    };
 
     // 3. Flip dirty=1 for the 4 date-dependent processes on the active
     //    destination. The TS cascade does NOT touch process_statuses.
@@ -170,6 +242,23 @@ pub async fn execute(
         _ => "null".to_string(),
     };
     let to_dates = format!("{start} to {end}");
+    let mut anchor_kv = vec![
+        ("days", days.to_string()),
+        ("end", end.to_string()),
+        ("from_dates", from_dates),
+        ("reason", reason_value),
+        ("start", start.to_string()),
+        ("to_dates", to_dates),
+    ];
+    let numbers = |v: &[i64]| v.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+    if !change.is_none() {
+        anchor_kv.push(("days_added", numbers(&change.added)));
+        anchor_kv.push(("days_dropped", numbers(&change.dropped)));
+        anchor_kv.push((
+            "days_renumbered",
+            change.moves.iter().map(|(a, b)| format!("{a}->{b}")).collect::<Vec<_>>().join(","),
+        ));
+    }
 
     // 5. INSERT new plan_events rows. The TS path emits them in a
     //    specific order; the sort_order bucket is per-group.
@@ -210,14 +299,7 @@ pub async fn execute(
         active_dest,
         "process_1_date_anchor",
         dest_process_p1_so,
-        &[
-            ("days", days.to_string()),
-            ("end", end.to_string()),
-            ("from_dates", from_dates.clone()),
-            ("reason", reason_value.clone()),
-            ("start", start.to_string()),
-            ("to_dates", to_dates.clone()),
-        ],
+        &anchor_kv,
     )
     .await.map_err(|e| e.to_string())?;
 
@@ -283,14 +365,7 @@ pub async fn execute(
         )
         .await.map_err(|e| e.to_string())?;
         let kv: &[(&str, String)] = match *evt {
-            "date_anchor_changed" => &[
-                ("days", days.to_string()),
-                ("end", end.to_string()),
-                ("from_dates", from_dates.clone()),
-                ("reason", reason_value.clone()),
-                ("start", start.to_string()),
-                ("to_dates", to_dates.clone()),
-            ],
+            "date_anchor_changed" => &anchor_kv,
             "marked_dirty" | "marked_global_dirty" => &[
                 ("dirty", "true".to_string()),
             ],
@@ -322,7 +397,7 @@ pub async fn execute(
     )
     .await?;
 
-    Ok(version_after)
+    Ok(moved)
 }
 
 

@@ -82,7 +82,7 @@ fn js_day_of_week(s: &str) -> Result<usize, String> {
 }
 
 // Thousands separators, matching JS Number.toLocaleString() for integers.
-fn locale(n: i64) -> String {
+pub(crate) fn locale(n: i64) -> String {
     let neg = n < 0;
     let digits = n.abs().to_string();
     let bytes = digits.as_bytes();

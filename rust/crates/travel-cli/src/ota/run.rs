@@ -49,7 +49,7 @@ pub fn resolve_url(template: &str, params: &BTreeMap<String, String>) -> Result<
     Ok(result)
 }
 
-fn find_placeholders(template: &str) -> Vec<String> {
+pub(crate) fn find_placeholders(template: &str) -> Vec<String> {
     let chars: Vec<char> = template.chars().collect();
     let mut names = Vec::new();
     let mut seen = BTreeSet::new();

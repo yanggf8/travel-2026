@@ -1,25 +1,28 @@
-//! `travel check-hours` — pre-trip open-hours and label-freshness check.
+//! `travel check-hours` — pre-trip open-hours, closing-day and label-freshness check.
 //!
-//! **Hours check**: for every named activity in the plan, reads `Hours: HH:MM-HH:MM`
-//! and optional `Closed: Mon,Tue,...` markers from the activity notes column.
-//! When no explicit start_time is set, the session is used as a proxy:
-//!   morning  → 09:00–12:00
-//!   noon     → 12:00–14:00
-//!   afternoon→ 14:00–18:00
-//!   evening  → 18:00–22:00
+//! **Hours check**: every activity and every meal, main and backup, on its date. The facts come
+//! from `place_hours` (`travel set-place-hours`): a meal finds its record through the name after
+//! `map:`, an activity through its title (either side of ｜) or a `map:` name in its notes. An
+//! activity without a record still uses `Hours: HH:MM-HH:MM` / `Closed: Mon,Tue` in its notes.
+//! Public holidays are those of the destination's country (`holidays`).
+//! Without a start_time the session stands in for the visit (`session_window`).
 //!
-//! Each activity is classified as:
-//!   ✅  open during the planned visit window
-//!   ⚠️  visit window partially outside opening hours
-//!   ❌  closed (day-of-week closure or fully outside hours)
-//!   ·   no hours data — cannot check
+//! Each line is one of: open / open only part of the time / CLOSED / HOLIDAY? (public holiday,
+//! closing unknown) / not verified (a fact is missing). Only the first counts as open.
 //!
 //! **Label freshness**: compares day themes and session focus labels against
 //! actual activities. Flags when a theme mentions a place that no longer
 //! appears in that day's activities (e.g., after deleting or moving activities).
 
+use crate::cascade::common::resolve_active_destination;
 use crate::db;
+use crate::place_hours::{judge, key, weekday, Holiday, Verdict};
 use libsql::{params, Connection};
+use regex::Regex;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+use travel_db::repo::holidays;
+use travel_db::repo::place_hours::{self as hours_repo, PlaceHours};
 
 // ── session time windows (minutes since midnight) ────────────────────────────
 const SESSION_WINDOWS: &[(&str, i64, i64)] = &[
@@ -104,8 +107,8 @@ fn scan_hhmm(chars: &[char], start: usize) -> Option<(i64, usize)> {
 }
 
 /// Parse `Closed: Mon,Tue,...` or `Closed: Wed` from notes.
-/// Returns a list of weekday numbers (0=Mon … 6=Sun) that are closed.
-fn parse_closed_days(notes: &str) -> Vec<u8> {
+/// Returns the closed weekdays as `Mon`..`Sun`.
+fn parse_closed_days(notes: &str) -> Vec<&'static str> {
     let lower = notes.to_lowercase();
     let idx = match lower.find("closed:") {
         Some(i) => i,
@@ -117,13 +120,13 @@ fn parse_closed_days(notes: &str) -> Vec<u8> {
     for token in segment.split(|c: char| c == ',' || c == ' ' || c == '/') {
         let t = token.trim();
         let dow = match t {
-            "mon" | "monday"    => Some(0u8),
-            "tue" | "tuesday"   => Some(1),
-            "wed" | "wednesday" => Some(2),
-            "thu" | "thursday"  => Some(3),
-            "fri" | "friday"    => Some(4),
-            "sat" | "saturday"  => Some(5),
-            "sun" | "sunday"    => Some(6),
+            "mon" | "monday"    => Some("Mon"),
+            "tue" | "tuesday"   => Some("Tue"),
+            "wed" | "wednesday" => Some("Wed"),
+            "thu" | "thursday"  => Some("Thu"),
+            "fri" | "friday"    => Some("Fri"),
+            "sat" | "saturday"  => Some("Sat"),
+            "sun" | "sunday"    => Some("Sun"),
             _ => None,
         };
         if let Some(d) = dow { days.push(d); }
@@ -131,41 +134,22 @@ fn parse_closed_days(notes: &str) -> Vec<u8> {
     days
 }
 
-/// Parse ISO date string "YYYY-MM-DD" → weekday 0=Mon … 6=Sun using
-/// Tomohiko Sakamoto's algorithm (no external crate needed).
-fn date_to_weekday(date: &str) -> Option<u8> {
-    let parts: Vec<&str> = date.split('-').collect();
-    if parts.len() < 3 { return None; }
-    let y: i32 = parts[0].parse().ok()?;
-    let m: i32 = parts[1].parse().ok()?;
-    let d: i32 = parts[2].parse().ok()?;
-    // Zeller / Sakamoto
-    let t = [0i32, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    let y = if m < 3 { y - 1 } else { y };
-    let dow = (y + y/4 - y/100 + y/400 + t[(m-1) as usize] + d) % 7;
-    // result: 0=Sun … 6=Sat → convert to 0=Mon … 6=Sun
-    Some(((dow + 6) % 7) as u8)
-}
-
-fn weekday_name(dow: u8) -> &'static str {
-    match dow {
-        0 => "Mon", 1 => "Tue", 2 => "Wed",
-        3 => "Thu", 4 => "Fri", 5 => "Sat",
-        _ => "Sun",
-    }
-}
-
 // ── result types ─────────────────────────────────────────────────────────────
-
-#[derive(PartialEq)]
-enum Status { Ok, Warning, Closed, Unknown }
 
 struct ActivityCheck {
     title: String,
     session: String,
-    status: Status,
-    detail: String,
+    verdict: Verdict,
     notes: String,
+}
+
+/// One restaurant of a meal row.
+struct MealCheck {
+    session: String,
+    /// "meal", "meal (main)" or "meal (backup)".
+    role: &'static str,
+    name: String,
+    verdict: Verdict,
 }
 
 struct DayCheck {
@@ -175,92 +159,117 @@ struct DayCheck {
     theme_zh: String,
     session_focus: Vec<(String, String, String)>, // (session, focus, focus_zh)
     activities: Vec<ActivityCheck>,
+    meals: Vec<MealCheck>,
+    holiday: Holiday,
+}
+
+impl DayCheck {
+    /// (session, kind, name, verdict) of everything checked, by session.
+    fn lines(&self) -> Vec<(&str, &str, String, &Verdict)> {
+        let mut out: Vec<(&str, &str, String, &Verdict)> = self
+            .activities
+            .iter()
+            .map(|a| (a.session.as_str(), "activity", place_title(&a.title), &a.verdict))
+            .chain(self.meals.iter().map(|m| (m.session.as_str(), m.role, m.name.clone(), &m.verdict)))
+            .collect();
+        out.sort_by_key(|l| ["morning", "noon", "afternoon", "evening"].iter().position(|s| *s == l.0));
+        out
+    }
+
+    fn heading(&self) -> String {
+        let holiday = match &self.holiday {
+            Holiday::Named(name) => format!("  PUBLIC HOLIDAY {name}"),
+            _ => String::new(),
+        };
+        format!("Day {} · {} {}{holiday}", self.day_number, self.date, weekday(&self.date).unwrap_or(""))
+    }
+}
+
+fn line(l: &(&str, &str, String, &Verdict)) -> String {
+    let (word, detail) = match l.3 {
+        Verdict::Open(d) => ("open", d),
+        Verdict::Partly(d) => ("PARTLY", d),
+        Verdict::Closed(d) => ("CLOSED", d),
+        Verdict::HolidayUnknown(d) => ("HOLIDAY?", d),
+        Verdict::NotVerified(d) => ("no data", d),
+    };
+    format!("  {word:<8} {:<9} {}: {} — {detail}", l.0, l.1, l.2)
+}
+
+/// A verdict someone has to act on.
+fn is_issue(v: &Verdict) -> bool {
+    matches!(v, Verdict::Closed(_) | Verdict::Partly(_) | Verdict::HolidayUnknown(_))
+}
+
+fn counts(days: &[DayCheck]) -> String {
+    let all: Vec<&Verdict> = days
+        .iter()
+        .flat_map(|d| d.activities.iter().map(|a| &a.verdict).chain(d.meals.iter().map(|m| &m.verdict)))
+        .collect();
+    let n = |f: fn(&Verdict) -> bool| all.iter().filter(|v| f(v)).count();
+    format!(
+        "Checked {} places: {} open, {} closed, {} open only part of the time, {} on a public holiday with closing unknown, {} not verified",
+        all.len(),
+        n(|v| matches!(v, Verdict::Open(_))),
+        n(|v| matches!(v, Verdict::Closed(_))),
+        n(|v| matches!(v, Verdict::Partly(_))),
+        n(|v| matches!(v, Verdict::HolidayUnknown(_))),
+        n(|v| matches!(v, Verdict::NotVerified(_))),
+    )
+}
+
+/// Only the lines that need action, for the end of `set-dates`.
+pub async fn print_summary(conn: &Connection, plan_id: &str, dest: &str) -> Result<(), String> {
+    let (days, calendar) = load_days(conn, plan_id, dest).await?;
+    println!("Opening days on the new dates. {}", counts(&days));
+    println!("  {calendar}");
+    for day in &days {
+        let issues: Vec<String> = day.lines().iter().filter(|l| is_issue(l.3)).map(line).collect();
+        if !issues.is_empty() || matches!(day.holiday, Holiday::Named(_)) {
+            println!("  {}", day.heading());
+            issues.iter().for_each(|l| println!("  {l}"));
+        }
+    }
+    println!("  Full list: travel check-hours --plan-id {plan_id}");
+    Ok(())
 }
 
 // ── main entry ───────────────────────────────────────────────────────────────
 
-pub async fn run(_args: &[String], plan_id: String) -> Result<(), String> {
-
+pub async fn run(args: &[String], plan_id: String) -> Result<(), String> {
+    let mut dest_flag = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dest" => dest_flag = Some(it.next().ok_or("missing value for --dest")?.as_str()),
+            f if crate::plan_resolver::is_resolver_flag(f) => {
+                it.next();
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
     let conn = db::connect_read().await?;
-
-    // Resolve active destination
-    let dest: String = conn
-        .query(
-            "SELECT active_destination FROM plan_metadata WHERE plan_id = ?1",
-            params![plan_id.clone()],
-        )
-        .await
-        .map_err(|e| format!("plan_metadata query failed: {e}"))?
-        .next()
-        .await
-        .map_err(|e| format!("plan_metadata row failed: {e}"))?
-        .ok_or_else(|| format!("Plan '{plan_id}' not found"))?
-        .get::<String>(0)
-        .map_err(|e| format!("active_destination read failed: {e}"))?;
-
-    let days = load_days(&conn, &plan_id, &dest).await?;
-
-    // ── render ────────────────────────────────────────────────────────────────
-    let total: usize = days.iter().map(|d| d.activities.len()).sum();
-    let n_warn: usize = days.iter()
-        .flat_map(|d| &d.activities)
-        .filter(|a| a.status == Status::Warning)
-        .count();
-    let n_closed: usize = days.iter()
-        .flat_map(|d| &d.activities)
-        .filter(|a| a.status == Status::Closed)
-        .count();
-    let n_unknown: usize = days.iter()
-        .flat_map(|d| &d.activities)
-        .filter(|a| a.status == Status::Unknown)
-        .count();
+    let dest = resolve_active_destination(&conn, &plan_id, dest_flag).await?;
+    let (days, calendar) = load_days(&conn, &plan_id, &dest).await?;
 
     println!("Open-hours check — {plan_id} ({dest})");
+    println!("{calendar}");
     println!();
-
     let mut any_issue = false;
-
+    let mut total = 0;
+    let mut n_unknown = 0;
     for day in &days {
-        let dow = date_to_weekday(&day.date)
-            .map(|d| format!(" {}", weekday_name(d)))
-            .unwrap_or_default();
-        println!("Day {} · {}{}  {}", day.day_number, day.date, dow, day.theme);
-
-        for a in &day.activities {
-            let icon = match a.status {
-                Status::Ok      => "✅",
-                Status::Warning => "⚠️ ",
-                Status::Closed  => "❌",
-                Status::Unknown => "·  ",
-            };
-            // Trim long titles with embedded Google Maps URLs
-            let display_title = a.title
-                .split('\n')
-                .next()
-                .unwrap_or(&a.title)
-                .trim();
-            let truncated = if display_title.chars().count() > 40 {
-                let cut: String = display_title.chars().take(38).collect();
-                format!("{cut}…")
-            } else {
-                display_title.to_string()
-            };
-            println!("  {} [{:9}] {}", icon, a.session, truncated);
-            if !a.detail.is_empty() && a.status != Status::Unknown {
-                println!("             {}", a.detail);
-            }
-            if matches!(a.status, Status::Warning | Status::Closed) {
-                any_issue = true;
-            }
+        println!("{}  {}", day.heading(), day.theme);
+        for l in day.lines() {
+            println!("{}", line(&l));
+            any_issue |= is_issue(l.3);
+            total += 1;
+            n_unknown += usize::from(matches!(l.3, Verdict::NotVerified(_)));
         }
         println!();
     }
-
     println!("─────────────────────────────────────────────");
-    println!(
-        "Checked {total} activities  ·  {} closed  ·  {} timing issues  ·  {} no data",
-        n_closed, n_warn, n_unknown
-    );
+    println!("{}", counts(&days));
 
     // ── label freshness check ─────────────────────────────────────────────────
     let stale_labels = check_label_freshness(&days);
@@ -298,7 +307,7 @@ pub async fn run(_args: &[String], plan_id: String) -> Result<(), String> {
             }
         }
         println!();
-        println!("Issues found — review ❌/⚠️  items above.");
+        println!("Issues found — review the CLOSED, PARTLY, HOLIDAY? and ❌/⚠️  items above.");
         std::process::exit(1);
     } else {
         println!();
@@ -311,19 +320,72 @@ pub async fn run(_args: &[String], plan_id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// The closing hours line when no activity failed. An activity without hours data
-/// was NOT checked, so it never counts as open.
+/// The closing hours line when nothing failed. A place without data was NOT checked, so it
+/// never counts as open.
 fn hours_verdict(total: usize, unknown: usize) -> String {
     let verified = total - unknown;
     if total == 0 {
-        "No activities to check.".to_string()
+        "Nothing to check.".to_string()
     } else if verified == 0 {
-        format!("Opening hours NOT verified: none of the {total} activities has hours data (add `Hours: HH:MM-HH:MM` to its notes).")
+        format!("Opening hours NOT verified: none of the {total} places has enough data (travel set-place-hours).")
     } else if unknown > 0 {
-        format!("{verified} of {total} activities verified open during planned visit windows; {unknown} NOT verified (no hours data).")
+        format!("{verified} of {total} places verified open at the planned time; {unknown} NOT verified (travel set-place-hours).")
     } else {
-        format!("All {total} activities are open during planned visit windows.")
+        format!("All {total} places are open at the planned time.")
     }
+}
+
+/// First line of a title, before ｜: what a place record for it is called.
+fn place_title(title: &str) -> String {
+    title.split(['\n', '｜']).next().unwrap_or("").trim().to_string()
+}
+
+/// The names after `map:` in a text.
+fn map_names(text: &str) -> Vec<String> {
+    static MAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[｜|]\s*map:([^｜|\n]+)").expect("map regex"));
+    MAP.captures_iter(text)
+        .map(|c| c[1].trim().trim_end_matches([',', '，', '、', ';', '；']).trim().to_string())
+        .collect()
+}
+
+/// The restaurants of one meal row. One row can hold both 主選 and 備選.
+fn meal_parts(meal: &str) -> Vec<(&'static str, String)> {
+    static ROLE: LazyLock<Regex> = LazyLock::new(|| Regex::new("(主選|備選)[：:]").expect("role regex"));
+    let mut cuts: Vec<(usize, &'static str)> = ROLE
+        .captures_iter(meal)
+        .filter_map(|c| {
+            let role = if &c[1] == "主選" { "meal (main)" } else { "meal (backup)" };
+            c.get(0).map(|m| (m.start(), role))
+        })
+        .collect();
+    if cuts.first().is_none_or(|(at, _)| !meal[..*at].trim().is_empty()) {
+        cuts.insert(0, (0, "meal"));
+    }
+    let ends = cuts.iter().skip(1).map(|(at, _)| *at).chain([meal.len()]).collect::<Vec<_>>();
+    cuts.iter().zip(ends).map(|((at, role), end)| (*role, meal[*at..end].to_string())).collect()
+}
+
+/// Meals start earlier than sights in the morning; otherwise the session window holds.
+fn meal_window(session: &str) -> (i64, i64) {
+    if session == "morning" { (7 * 60, 10 * 60) } else { session_window(session) }
+}
+
+/// Being let in for an hour is enough for a meal.
+const MEAL_MINUTES: i64 = 60;
+
+/// `Hours:` / `Closed:` markers of an activity without a place record. They say nothing
+/// about public holidays.
+fn from_notes(notes: &str) -> Option<PlaceHours> {
+    let closed = parse_closed_days(notes);
+    let hours = parse_hours(notes);
+    if closed.is_empty() && hours.is_none() {
+        return None;
+    }
+    Some(PlaceHours {
+        hours: hours.map(|(a, b)| format!("{}-{}", fmt_hhmm(a), fmt_hhmm(b))).unwrap_or_default(),
+        closed_weekdays: if closed.is_empty() { "none".to_string() } else { closed.join(",") },
+        ..Default::default()
+    })
 }
 
 /// Extract keywords from a theme/focus string (split by ・, ·, /, ,)
@@ -488,7 +550,15 @@ fn check_meal_reservations(days: &[DayCheck]) -> Vec<String> {
     issues
 }
 
-async fn load_days(conn: &Connection, plan_id: &str, dest: &str) -> Result<Vec<DayCheck>, String> {
+/// The itinerary with a verdict on every place, and one line about the holiday calendar.
+async fn load_days(
+    conn: &Connection,
+    plan_id: &str,
+    dest: &str,
+) -> Result<(Vec<DayCheck>, String), String> {
+    let places: HashMap<String, PlaceHours> =
+        hours_repo::list(conn).await?.into_iter().map(|p| (key(&p.place), p)).collect();
+
     // Load days with both EN and ZH themes
     let mut day_rows = conn
         .query(
@@ -510,8 +580,11 @@ async fn load_days(conn: &Connection, plan_id: &str, dest: &str) -> Result<Vec<D
             theme_zh: r.get(3).unwrap_or_default(),
             session_focus: Vec::new(),
             activities: Vec::new(),
+            meals: Vec::new(),
+            holiday: Holiday::Unchecked,
         });
     }
+    let calendar = mark_holidays(conn, dest, &mut days).await?;
 
     // Load session focus labels
     let mut tod_rows = conn
@@ -563,9 +636,6 @@ async fn load_days(conn: &Connection, plan_id: &str, dest: &str) -> Result<Vec<D
         };
 
         let notes_str = notes.as_deref().unwrap_or("");
-        let hours = parse_hours(notes_str);
-        let closed_days = parse_closed_days(notes_str);
-
         // Determine visit window
         let (vis_open, vis_close) = if let (Some(s), Some(e)) = (&start_time, &end_time) {
             match (parse_hhmm(s), parse_hhmm(e)) {
@@ -579,84 +649,93 @@ async fn load_days(conn: &Connection, plan_id: &str, dest: &str) -> Result<Vec<D
             session_window(&session)
         };
 
-        let (status, detail) = classify(
-            &day.date,
-            vis_open,
-            vis_close,
-            hours,
-            &closed_days,
-        );
-
-        day.activities.push(ActivityCheck {
-            title,
-            session,
-            status,
-            detail,
-            notes: notes_str.to_string(),
-        });
+        let mut names = vec![title.clone(), place_title(&title)];
+        names.extend(title.split(['\n', '｜']).map(|t| t.trim().to_string()));
+        names.extend(map_names(notes_str));
+        names.extend(map_names(&title));
+        let record = names.iter().find_map(|n| places.get(&key(n))).cloned();
+        let verdict = match record.or_else(|| from_notes(notes_str)) {
+            Some(p) => judge(&p, &day.date, &day.holiday, (vis_open, vis_close), i64::MAX),
+            None => no_record(&place_title(&title)),
+        };
+        day.activities.push(ActivityCheck { title, session, verdict, notes: notes_str.to_string() });
     }
 
-    Ok(days)
+    let mut meal_rows = conn
+        .query(
+            "SELECT day_number, session_type, meal FROM session_meals \
+             WHERE plan_id = ?1 AND destination = ?2 ORDER BY day_number, session_type, sort_order",
+            params![plan_id.to_string(), dest.to_string()],
+        )
+        .await
+        .map_err(|e| format!("session_meals query failed: {e}"))?;
+    while let Some(r) = meal_rows.next().await.map_err(|e| format!("meal row: {e}"))? {
+        let number: i64 = r.get(0).map_err(|e| format!("meal day: {e}"))?;
+        let session: String = r.get(1).map_err(|e| format!("meal session: {e}"))?;
+        let meal: String = r.get(2).map_err(|e| format!("meal text: {e}"))?;
+        let Some(day) = days.iter_mut().find(|d| d.day_number == number) else { continue };
+        for (role, text) in meal_parts(&meal) {
+            let (name, verdict) = match map_names(&text).into_iter().next() {
+                None => (
+                    text.chars().take(24).collect(),
+                    Verdict::NotVerified("no `map:` name in the meal, so no place record".to_string()),
+                ),
+                Some(name) => {
+                    let verdict = match places.get(&key(&name)) {
+                        Some(p) => judge(p, &day.date, &day.holiday, meal_window(&session), MEAL_MINUTES),
+                        None => no_record(&name),
+                    };
+                    (name, verdict)
+                }
+            };
+            day.meals.push(MealCheck { session: session.clone(), role, name, verdict });
+        }
+    }
+    Ok((days, calendar))
 }
 
-fn classify(
-    date: &str,
-    vis_open: i64,
-    vis_close: i64,
-    hours: Option<(i64, i64)>,
-    closed_days: &[u8],
-) -> (Status, String) {
-    // Check day-of-week closure first
-    if !closed_days.is_empty() {
-        if let Some(dow) = date_to_weekday(date) {
-            if closed_days.contains(&dow) {
-                return (
-                    Status::Closed,
-                    format!("Closed on {}s", weekday_name(dow)),
-                );
+fn no_record(name: &str) -> Verdict {
+    Verdict::NotVerified(format!("no record; travel set-place-hours \"{name}\" ..."))
+}
+
+/// Set each day's `holiday` from the destination country's calendar.
+async fn mark_holidays(conn: &Connection, dest: &str, days: &mut [DayCheck]) -> Result<String, String> {
+    let Some(country) = holidays::country_of(conn, dest).await? else {
+        return Ok(format!("Public holidays NOT CHECKED: no calendar is known for {dest}'s country"));
+    };
+    let mut years: HashMap<i32, Option<Vec<(String, String)>>> = HashMap::new();
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for day in days {
+        let Some(year) = day.date.get(..4).and_then(|y| y.parse::<i32>().ok()) else { continue };
+        if !years.contains_key(&year) {
+            years.insert(year, holidays::named(conn, country, year).await?);
+        }
+        day.holiday = match &years[&year] {
+            None => {
+                missing.push(year);
+                Holiday::Unchecked
+            }
+            Some(list) => match list.iter().find(|(d, _)| *d == day.date) {
+                Some((_, name)) => Holiday::Named(name.clone()),
+                None => Holiday::No,
+            },
+        };
+        if let Holiday::Named(name) = &day.holiday {
+            let text = format!("{} {name}", day.date);
+            if !found.contains(&text) {
+                found.push(text);
             }
         }
     }
-
-    let Some((open, close)) = hours else {
-        return (Status::Unknown, String::new());
-    };
-
-    // Fully outside hours
-    if vis_close <= open || vis_open >= close {
-        return (
-            Status::Closed,
-            format!(
-                "Visit window {}-{} is outside opening hours {}-{}",
-                fmt_hhmm(vis_open), fmt_hhmm(vis_close),
-                fmt_hhmm(open), fmt_hhmm(close)
-            ),
-        );
+    missing.dedup();
+    if let Some(year) = missing.first() {
+        return Ok(format!(
+            "Public holidays NOT CHECKED: no {country} calendar for {year} (travel db fetch holidays <csv-url>)"
+        ));
     }
-
-    // Partially outside
-    if vis_open < open || vis_close > close {
-        let mut parts = Vec::new();
-        if vis_open < open {
-            parts.push(format!("venue opens at {}", fmt_hhmm(open)));
-        }
-        if vis_close > close {
-            parts.push(format!("venue closes at {}", fmt_hhmm(close)));
-        }
-        return (
-            Status::Warning,
-            format!(
-                "Hours {}-{}: {}",
-                fmt_hhmm(open), fmt_hhmm(close),
-                parts.join(", ")
-            ),
-        );
-    }
-
-    (
-        Status::Ok,
-        format!("Hours {}-{}", fmt_hhmm(open), fmt_hhmm(close)),
-    )
+    let list = if found.is_empty() { "none on these days".to_string() } else { found.join(", ") };
+    Ok(format!("Public holidays ({country}): {list}"))
 }
 
 #[cfg(test)]
@@ -670,7 +749,27 @@ mod tests {
         assert!(!none.contains("All"), "{none}");
         let some = hours_verdict(5, 2);
         assert!(some.contains("3 of 5") && some.contains("2 NOT verified"), "{some}");
-        assert_eq!(hours_verdict(4, 0), "All 4 activities are open during planned visit windows.");
-        assert_eq!(hours_verdict(0, 0), "No activities to check.");
+        assert_eq!(hours_verdict(4, 0), "All 4 places are open at the planned time.");
+        assert_eq!(hours_verdict(0, 0), "Nothing to check.");
+    }
+
+    #[test]
+    fn a_meal_row_gives_its_main_and_backup_places() {
+        let both = "主選：博多烏龍麵｜葉隠うどん：予約不可｜map:葉隠うどん 博多, 備選：烏龍麵｜弥太郎｜map:弥太郎うどん 天神南";
+        let parts = meal_parts(both);
+        assert_eq!(parts.iter().map(|p| p.0).collect::<Vec<_>>(), ["meal (main)", "meal (backup)"]);
+        assert_eq!(map_names(&parts[0].1), ["葉隠うどん 博多"]);
+        assert_eq!(map_names(&parts[1].1), ["弥太郎うどん 天神南"]);
+        let plain = meal_parts("關西機場簡餐｜12:55起飛｜map:関西国際空港");
+        assert_eq!((plain.len(), plain[0].0), (1, "meal"));
+        assert!(map_names("機上午餐").is_empty());
+    }
+
+    #[test]
+    fn note_markers_still_work_but_say_nothing_about_holidays() {
+        let p = from_notes("Hours: 9:00-17:00\nClosed: Mon,Tue").unwrap();
+        assert_eq!((p.hours.as_str(), p.closed_weekdays.as_str(), p.closed_holidays.as_str()), ("09:00-17:00", "Mon,Tue", ""));
+        assert_eq!(from_notes("Hours: 09:00-17:00").unwrap().closed_weekdays, "none");
+        assert_eq!(from_notes("庭園8:45-17:30"), None);
     }
 }

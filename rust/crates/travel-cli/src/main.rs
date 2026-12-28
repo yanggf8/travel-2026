@@ -14,6 +14,7 @@ mod db_query_offers;
 mod db_status;
 mod db_token_status;    // db token-status (diagnose Turso credential resolution)
 mod destination_ref;
+mod fit; // fit set-conditions/conditions/set-source/sources/read/options/save/compare — agency FIT search
 mod fit_view;
 mod flights;
 mod flow_decision; // flow-decision — audited stage entry/skip/mode recorder (F6)
@@ -51,6 +52,8 @@ mod transit_key; // shared destination_transit pair-key math (derive-routes look
 mod query_recommendations;
 mod set_airport_transfer;
 mod set_dates;
+mod date_review; // what to re-read after set-dates
+mod place_hours; // set-place-hours / list-place-hours — opening hours and closing days per place
 mod set_day_theme;
 mod set_flight;
 mod set_hotel;
@@ -280,6 +283,8 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [cmd, rest @ ..] if cmd == "set-poi-title" => {
             set_poi_title::run(rest).await
         }
+        [cmd, rest @ ..] if cmd == "set-place-hours" => place_hours::run_set(rest).await,
+        [cmd, rest @ ..] if cmd == "list-place-hours" => place_hours::run_list(rest).await,
         [cmd, rest @ ..] if cmd == "set-place-name" => {
             set_place_name::run(rest).await
         }
@@ -313,6 +318,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [cmd, rest @ ..] if cmd == "ota-status" => {
             ota_status::run(rest).await
         }
+        [group, rest @ ..] if group == "fit" => fit::dispatch(rest).await,
         [group, sub, rest @ ..] if group == "ota" => ota::dispatch(sub, rest).await,
         [cmd, rest @ ..] if cmd == "add-offer" => {
             add_offer::run(rest).await
@@ -336,33 +342,12 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         [cmd, rest @ ..] if cmd == "set-dates" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
-                println!("Usage:\n  travel set-dates <start> <end> [reason] [--plan-id <id>]\n  (also moves every itinerary day so Day 1 = <start>)");
+                println!("{}", set_dates::USAGE);
                 return Ok(());
             }
-            // Parse: set-dates <start> <end> [reason...]
-            if rest.len() < 2 {
-                return Err("Error: set-dates requires <start> and <end> dates\n\
-                            Example: set-dates 2026-02-13 2026-02-17 \"Agent offered Feb 13\""
-                    .to_string());
-            }
-            let start = rest[0].clone();
-            let end = rest[1].clone();
-            // The plan-selection flags are not part of the free-text reason.
-            let mut words: Vec<&str> = Vec::new();
-            let mut it = rest[2..].iter();
-            while let Some(a) = it.next() {
-                match a.as_str() {
-                    "--plan-id" | "--travel-date" | "--travel-start" | "--travel-end" => {
-                        it.next();
-                    }
-                    w => words.push(w),
-                }
-            }
-            let reason = (!words.is_empty()).then(|| words.join(" "));
-            // Resolve plan_id (TRAVEL_PLAN_ID env for now, matching TS CLI)
+            let args = set_dates::parse(rest)?;
             let plan_id = plan_resolver::resolve_plan_id(rest).await?;
-            set_dates::run(start, end, reason, plan_id).await.map_err(|e| e.to_string())?;
-            Ok(())
+            set_dates::run(args, plan_id).await
         }
         [cmd, rest @ ..] if cmd == "update-offer" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
@@ -912,7 +897,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             db_sync_events::run(rest).await
         }
         [group, sub, action, rest @ ..] if group == "db" && sub == "fetch" && action == "holidays" => {
-            if wants_help(rest, "travel db fetch holidays [url]  (fetch + store the Taiwan holiday calendar — a WRITE)") {
+            if wants_help(rest, "travel db fetch holidays <csv-url>  (store Taiwan's DGPA calendar or Japan's Cabinet Office list, told apart by the file header — a WRITE)") {
                 return Ok(());
             }
             db_fetch_holidays::run(rest).await
@@ -1070,7 +1055,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         [cmd, rest @ ..] if cmd == "check-hours" => {
-            if wants_help(rest, "travel check-hours [--dest slug]\n  (flag activities scheduled outside their POI open hours)") { return Ok(()); }
+            if wants_help(rest, "travel check-hours [--dest slug]\n  (activities and meals, main and backup, against place_hours: weekday and public-holiday closing, opening hours;\n   an activity without a place record still reads `Hours:` / `Closed:` from its notes)") { return Ok(()); }
             let plan_id = plan_resolver::resolve_plan_id(rest).await?;
             check_hours::run(rest, plan_id).await?;
             Ok(())
@@ -1246,7 +1231,8 @@ VIEWS\n\
 \n\
 ITINERARY EDITS (mutations — audited; most take [--dest slug])\n\
   create-plan <plan_id> --dest <slug> --start <d> --end <d> --airport <IATA> [--region ..] [--nights N]  Create a fast-path plan\n\
-  set-dates <start> <end> [reason]\n\
+  set-dates <start> <end> [reason] [--add-at <day>] [--drop-days <day,day>]  Move the trip; adds missing days, lists what a shorter trip would delete, then what to re-read\n\
+  set-place-hours \"<place>\" [--hours ..] [--closed Wed,Thu|none] [--holidays open|closed] | list-place-hours  Opening hours and closing days per place, used by check-hours\n\
   add-document <doc_key> --kind K --label EN --label-zh ZH --file PATH [--day N]... | remove-document <doc_key>\n\
   notes [--plan-id P [--day N]] | note show|add|update|delete|add-image|delete-image|purge-deleted | note-share <id>|deactivate|clear   Travel notes (independent of plans; see `note --help`)\n\
   set-day-theme <day> [theme] [--zh \"<zh>\"]\n\
@@ -1281,6 +1267,7 @@ SHOP / OFFERS\n\
   add-offer | add-besttour-offer | add-lifetour-offer | update-offer | select-offer\n\
   shaping-init | shaping-compare | shaping-adopt | shaping-baseline | shaping-export | shaping-import\n\
   query-tour-group-offers | import-tour-group-offers | compare-offers | search-offers\n\
+  fit {{set-conditions|conditions|set-source|sources|read|options|save|compare}}  Agency flight+hotel packages: open every registered agency page for a range of departure dates, save the quotes read, compare them; options drives Settour and StarTravel to list flights, hotels and rooms\n\
   ota {{enqueue|claim|heartbeat|finish|reap-stale|run|write-offers|observations|show-capture}}\n\
 \n\
 VALIDATE / CHECKS\n\

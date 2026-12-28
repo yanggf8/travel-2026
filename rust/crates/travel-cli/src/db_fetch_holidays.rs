@@ -1,4 +1,4 @@
-//! `db fetch holidays` — port of scripts/fetch-taiwan-holidays.ts.
+//! `db fetch holidays` — official public-holiday calendars, Taiwan and Japan.
 //!
 //! Fetches the official Taiwan public-holiday calendar (中華民國政府行政機關辦公
 //! 日曆表) published by DGPA (行政院人事行政總處) as CSV, and upserts it into the
@@ -12,6 +12,12 @@
 //!
 //! 是否放假: 0 = workday, 1 = makeup workday (補班日), 2 = holiday/weekend off.
 //!
+//! Japan: the Cabinet Office list (https://www8.cao.go.jp/chosei/shukujitsu/gaiyou.html),
+//! Shift_JIS, holidays only, every year since 1955:
+//!   国民の祝日・休日月日,国民の祝日・休日名称
+//!   2027/2/11,建国記念の日
+//! The header tells the two files apart. Only years from the current one on are kept.
+//!
 //! Repo policy: live fetch only — NO fabricated/hardcoded holiday data. If the
 //! source is unreachable the command fails loud (it never falls back).
 
@@ -20,6 +26,109 @@ use std::process::Command;
 
 const COUNTRY: &str = "taiwan";
 const SOURCE_LABEL: &str = "DGPA 行政院人事行政總處 中華民國政府行政機關辦公日曆表";
+
+const JAPAN: &str = "japan";
+const JAPAN_LABEL: &str = "内閣府 国民の祝日・休日";
+const JAPAN_HEADER: &str = "国民の祝日・休日月日";
+
+/// Japan's list: a holiday name per date, from `from_year` on.
+fn parse_japan(text: &str, from_year: i32) -> Result<Vec<CsvRow>, String> {
+    use chrono::{Datelike, NaiveDate};
+    let mut rows = Vec::new();
+    for line in text.lines().skip(1).map(str::trim).filter(|l| !l.is_empty()) {
+        let bad = || format!("unexpected line in the Japan holiday file: {line}");
+        let (date, name) = line.split_once(',').ok_or_else(bad)?;
+        let date = NaiveDate::parse_from_str(date.trim(), "%Y/%m/%d").map_err(|_| bad())?;
+        if name.trim().is_empty() {
+            return Err(bad());
+        }
+        if date.year() >= from_year {
+            rows.push(CsvRow {
+                date: date.to_string(),
+                day_of_week: ["月", "火", "水", "木", "金", "土", "日"][date.weekday().num_days_from_monday() as usize]
+                    .to_string(),
+                is_holiday: 2,
+                name: Some(name.trim().to_string()),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// UTF-8 as it is; anything else is read as Japanese Shift_JIS through `iconv`.
+fn decode(bytes: Vec<u8>) -> Result<String, String> {
+    use std::io::Write;
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return Ok(text),
+        Err(e) => e.into_bytes(),
+    };
+    let mut child = Command::new("iconv")
+        .args(["-f", "CP932", "-t", "UTF-8"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("iconv is needed to read the Shift_JIS file: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("iconv has no stdin")?;
+    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
+    let out = child.wait_with_output().map_err(|e| format!("iconv failed: {e}"))?;
+    let written = writer.join().map_err(|_| "iconv writer failed".to_string())?;
+    if !out.status.success() || written.is_err() {
+        return Err("the file is neither UTF-8 nor Shift_JIS".to_string());
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("iconv output: {e}"))
+}
+
+/// Replace the stored years with the file's: a holiday that moved must not stay behind.
+async fn store_japan(url: &str, rows: &[CsvRow]) -> Result<(), String> {
+    use crate::cascade::common::{begin_immediate, finish_tx};
+    let conn = crate::db::connect_write().await?;
+    let fetched_at = chrono::Utc::now().to_rfc3339();
+    let (first, last) = (&rows[0].date[..4], &rows[rows.len() - 1].date[..4]);
+    begin_immediate(&conn, "db fetch holidays").await?;
+    let outcome = async {
+        conn.execute(
+            "DELETE FROM holidays WHERE country = ?1 AND date >= ?2 AND date <= ?3",
+            params![JAPAN, format!("{first}-01-01"), format!("{last}-12-31")],
+        )
+        .await
+        .map_err(|e| format!("holidays DELETE failed: {e}"))?;
+        for r in rows {
+            conn.execute(
+                "INSERT INTO holidays \
+                    (country, year, date, name, day_of_week, is_holiday, \
+                     source_url, source_label, fetched_at, confidence) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'authoritative')",
+                params![
+                    JAPAN,
+                    r.date[..4].parse::<i64>().map_err(|e| e.to_string())?,
+                    r.date.clone(),
+                    r.name.clone(),
+                    r.day_of_week.clone(),
+                    r.is_holiday,
+                    url.to_string(),
+                    JAPAN_LABEL,
+                    fetched_at.clone()
+                ],
+            )
+            .await
+            .map_err(|e| format!("holidays INSERT failed for {}: {e}", r.date))?;
+        }
+        crate::catalog_audit::record_catalog_run(
+            &conn,
+            "db fetch holidays",
+            &format!("{JAPAN} {first}..{last}: {} holidays", rows.len()),
+        )
+        .await
+        .map(|_| ())
+    }
+    .await;
+    finish_tx(&conn, "db fetch holidays", outcome).await?;
+    println!("Stored {} Japanese public holidays, {first}..{last}:", rows.len());
+    for r in rows {
+        println!("  {} ({}) {}", r.date, r.day_of_week, r.name.as_deref().unwrap_or(""));
+    }
+    Ok(())
+}
 
 struct CsvRow {
     date: String,         // YYYY-MM-DD
@@ -80,7 +189,8 @@ fn parse_csv(text: &str) -> Result<Vec<CsvRow>, String> {
 pub async fn run(args: &[String]) -> Result<(), String> {
     let url = args.first().ok_or_else(|| {
         "Usage: db fetch holidays <csv-url>\n  \
-         Get the URL from: https://data.gov.tw/dataset/14718"
+         Taiwan: get the URL from https://data.gov.tw/dataset/14718\n  \
+         Japan: https://www8.cao.go.jp/chosei/shukujitsu/syukujitsu.csv"
             .to_string()
     })?;
 
@@ -90,15 +200,23 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         .arg("-sfL")
         .arg(url)
         .output()
-        .map_err(|e| format!("DGPA CSV request failed: {e}"))?;
+        .map_err(|e| format!("holiday CSV request failed: {e}"))?;
     if !output.status.success() {
         return Err(format!(
-            "DGPA CSV request failed: curl exit {:?}",
+            "holiday CSV request failed: curl exit {:?}",
             output.status.code()
         ));
     }
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let text = decode(output.stdout)?;
     println!("Got {} bytes", text.len());
+    if text.trim_start_matches('\u{FEFF}').starts_with(JAPAN_HEADER) {
+        let year = chrono::Datelike::year(&chrono::Local::now());
+        let rows = parse_japan(&text, year)?;
+        if rows.is_empty() {
+            return Err(format!("the file has no holidays from {year} on"));
+        }
+        return store_japan(url, &rows).await;
+    }
 
     let rows = parse_csv(&text)?;
     if rows.is_empty() {
@@ -173,4 +291,26 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn japan_list_keeps_named_holidays_from_a_year_on() {
+        let text = "国民の祝日・休日月日,国民の祝日・休日名称\r\n1955/1/1,元日\r\n2027/2/11,建国記念の日\r\n2027/3/22,休日\r\n";
+        let rows = parse_japan(text, 2026).unwrap();
+        let got: Vec<_> = rows.iter().map(|r| (r.date.as_str(), r.day_of_week.as_str(), r.name.as_deref())).collect();
+        assert_eq!(got, [("2027-02-11", "木", Some("建国記念の日")), ("2027-03-22", "月", Some("休日"))]);
+        assert!(parse_japan("h\n2027/2/30,x\n", 2026).is_err());
+        assert!(parse_japan("h\nnot a date\n", 2026).is_err());
+    }
+
+    #[test]
+    fn shift_jis_bytes_are_decoded() {
+        // 元日 in Shift_JIS.
+        assert_eq!(decode(vec![0x8c, 0xb3, 0x93, 0xfa]).unwrap(), "元日");
+        assert_eq!(decode("元日".as_bytes().to_vec()).unwrap(), "元日");
+    }
 }

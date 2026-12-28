@@ -152,4 +152,6 @@ Which do you prefer?"
 
 ```bash
 ./bin/travel set-dates 2026-02-25 2026-03-01
+# Itinerary already drafted: a longer range adds empty days, a shorter one needs --drop-days <day,day>.
+# Read the "Read again" list it prints; fix those texts by hand.
 ```

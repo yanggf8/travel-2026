@@ -99,6 +99,17 @@ impl OfferFilter {
         self
     }
 
+    /// Leave out offers written by a `group_tour` job: `offers.type` files guided tours
+    /// under `package` too.
+    pub fn not_group_tour(mut self) -> Self {
+        self.conds.push(
+            "NOT EXISTS (SELECT 1 FROM ota_jobs j WHERE j.job_id = offers.produced_by_job_id \
+             AND j.product_type = 'group_tour')"
+                .to_string(),
+        );
+        self
+    }
+
     /// `source_id = ?`
     pub fn source_id(mut self, value: &str) -> Self {
         self.push_text("source_id =", value);
@@ -251,7 +262,8 @@ pub const DEDUP_HASH_FIELDS: &[&str] = &[
 /// Columns excluded from the dedup hash and why that is safe: provenance (`id`, `source_file`,
 /// `capture_id`, `produced_by_*`, `parser_*`, `capture_checksum`, `parser_rule_checksum`,
 /// `normalizer_version`), temporal (`scraped_at`, `created_at`, `last_seen_at`, `dedup_key`),
-/// derived per job (`region`), or live-schema legacy columns not present on [`OfferRow`]
+/// derived per job (`region`), quote extras refreshed on every check (`product_code`,
+/// `seats_left`, `url` — see [`save_quote`]), or live-schema legacy columns not present on [`OfferRow`]
 /// (`raw_data`, `hotel_area`, `includes` — the agent path never sets them).
 pub const DEDUP_EXCLUDED_FIELDS: &[&str] = &[
     "id",
@@ -271,6 +283,9 @@ pub const DEDUP_EXCLUDED_FIELDS: &[&str] = &[
     "capture_checksum",
     "parser_rule_checksum",
     "normalizer_version",
+    "product_code",
+    "seats_left",
+    "url",
 ];
 
 /// Normalized length-prefixed text component: `"<char-len>:<trimmed lowercased>"`, with an
@@ -389,6 +404,159 @@ pub async fn insert(conn: &Connection, row: &OfferRow) -> Result<InsertResult, S
         inserted: 0,
         deduped: 1,
     })
+}
+
+/// What a FIT quote carries beyond [`OfferRow`]. Not part of the content hash: a
+/// re-check of the same price refreshes these in place.
+#[derive(Debug, Clone, Default)]
+pub struct QuoteExtras {
+    pub product_code: Option<String>,
+    pub seats_left: Option<i64>,
+    pub url: Option<String>,
+}
+
+/// Insert a quote (or bump the identical one already stored) and set its extras.
+/// Refuses a check older than the stored one, which would otherwise move
+/// `last_seen_at` backwards. Call inside a transaction.
+pub async fn save_quote(
+    conn: &Connection,
+    row: &OfferRow,
+    extras: &QuoteExtras,
+) -> Result<InsertResult, String> {
+    let key = dedup_key(row);
+    let mut rows = conn
+        .query(
+            "SELECT id, COALESCE(last_seen_at, scraped_at) FROM offers WHERE dedup_key = ?1",
+            libsql::params![key.clone()],
+        )
+        .await
+        .map_err(|e| format!("offers quote lookup failed: {e}"))?;
+    if let Some(r) = rows.next().await.map_err(|e| e.to_string())? {
+        let id: String = r.get(0).map_err(|e| e.to_string())?;
+        let seen: String = r.get(1).map_err(|e| e.to_string())?;
+        if seen > row.scraped_at {
+            return Err(format!(
+                "offer {id} was already checked at {seen}, later than this quote's {}",
+                row.scraped_at
+            ));
+        }
+    }
+    drop(rows);
+    let result = insert(conn, row).await?;
+    conn.execute(
+        "UPDATE offers SET product_code = ?1, seats_left = ?2, url = ?3 WHERE dedup_key = ?4",
+        libsql::params![extras.product_code.clone(), extras.seats_left, extras.url.clone(), key],
+    )
+    .await
+    .map_err(|e| format!("offers quote extras failed: {e}"))?;
+    Ok(result)
+}
+
+/// One priced package offer as the FIT comparison shows it ('' = not recorded).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FitQuote {
+    pub offer_id: String,
+    pub source_id: String,
+    /// `ota_sources.name`, '' when the source is not catalogued.
+    pub source_name: String,
+    pub product_code: String,
+    pub destination: String,
+    pub departure_date: String,
+    pub return_date: String,
+    pub price_per_person: i64,
+    pub currency: String,
+    pub airline: String,
+    pub flight_outbound: String,
+    pub flight_return: String,
+    pub hotel_name: String,
+    pub availability: String,
+    pub seats_left: Option<i64>,
+    pub url: String,
+    pub checked_at: String,
+}
+
+/// Which trip a quote prices, ignoring the price itself: two quotes with the same
+/// identity are two checks of one thing.
+pub fn quote_identity(fields: [&str; 8]) -> String {
+    fields.map(|f| hash_text(Some(f))).join("\u{1f}")
+}
+
+impl FitQuote {
+    pub fn identity(&self) -> String {
+        quote_identity([
+            &self.source_id,
+            &self.product_code,
+            &self.destination,
+            &self.departure_date,
+            &self.return_date,
+            &self.hotel_name,
+            &self.flight_outbound,
+            &self.flight_return,
+        ])
+    }
+}
+
+/// Priced FIT package offers departing in `from..=to`, the newest check of each trip only.
+pub async fn latest_fit_quotes(
+    conn: &Connection,
+    from: &str,
+    to: &str,
+    destination: Option<&str>,
+) -> Result<Vec<FitQuote>, String> {
+    let mut filter = OfferFilter::new()
+        .offer_type("package")
+        .departure_from(from)
+        .departure_to(to)
+        .not_group_tour();
+    if let Some(d) = destination {
+        filter = filter.destination(d);
+    }
+    let built = filter.build();
+    let sql = format!(
+        "SELECT id, source_id, \
+                COALESCE((SELECT s.name FROM ota_sources s WHERE s.source_id = offers.source_id), ''), \
+                COALESCE(product_code, ''), COALESCE(destination, ''), departure_date, \
+                COALESCE(return_date, ''), price_per_person, COALESCE(NULLIF(currency, ''), 'TWD'), \
+                COALESCE(airline, ''), COALESCE(flight_outbound, ''), COALESCE(flight_return, ''), \
+                COALESCE(hotel_name, ''), COALESCE(availability, ''), seats_left, COALESCE(url, ''), \
+                COALESCE(last_seen_at, scraped_at) AS checked \
+         FROM offers {} AND price_per_person IS NOT NULL ORDER BY checked DESC, id",
+        built.clause
+    );
+    let mut rows = conn
+        .query(&sql, libsql::params_from_iter(built.params))
+        .await
+        .map_err(|e| format!("offers FIT quote query failed: {e}"))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    while let Some(r) = rows.next().await.map_err(|e| e.to_string())? {
+        let text = |i: i32| r.get::<String>(i).map_err(|e| format!("offers FIT quote column {i}: {e}"));
+        let quote = FitQuote {
+            offer_id: text(0)?,
+            source_id: text(1)?,
+            source_name: text(2)?,
+            product_code: text(3)?,
+            destination: text(4)?,
+            departure_date: text(5)?,
+            return_date: text(6)?,
+            price_per_person: r.get::<i64>(7).map_err(|e| format!("offers FIT quote column 7: {e}"))?,
+            currency: text(8)?,
+            airline: text(9)?,
+            flight_outbound: text(10)?,
+            flight_return: text(11)?,
+            hotel_name: text(12)?,
+            availability: text(13)?,
+            seats_left: r
+                .get::<Option<i64>>(14)
+                .map_err(|e| format!("offers FIT quote column 14: {e}"))?,
+            url: text(15)?,
+            checked_at: text(16)?,
+        };
+        if seen.insert(quote.identity()) {
+            out.push(quote);
+        }
+    }
+    Ok(out)
 }
 
 /// Latest offer row for `(id, scraped_at)` PK lookup.
@@ -682,7 +850,7 @@ mod tests {
             "includes", "scraped_at", "created_at", "source_file", "capture_id",
             "produced_by_job_id", "produced_by_attempt_id", "parser_method", "capture_checksum",
             "parser_rule_checksum", "normalizer_version", "offer_key", "dedup_key",
-            "last_seen_at",
+            "last_seen_at", "product_code", "seats_left", "url",
         ];
         for col in live {
             assert!(all.contains(col), "column {col} missing from hash+excluded lists");

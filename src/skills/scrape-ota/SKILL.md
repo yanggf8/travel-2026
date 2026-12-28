@@ -31,6 +31,9 @@ offers you hand back as TSV (`write-offers`: normalized `offers` rows + `agent_p
 a token-guarded `ota_jobs`/`ota_attempts` audit trail). You are the parser — there is no page text
 you can't read once the capture returns.
 
+> **Searching FIT packages (機加酒) across agencies or dates? Use `travel fit read / options / save / compare`**
+> (`docs/reference/CLI.md` → FIT search). The job + claim-token flow below is for everything else.
+
 ## When to use
 
 - User provides an OTA URL (besttour, liontravel, lifetour, settour, eztravel, …)

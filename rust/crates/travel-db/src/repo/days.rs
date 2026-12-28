@@ -474,6 +474,17 @@ pub async fn insert_variant_day(
     )
     .await
     .map_err(|e| format!("days INSERT failed: {e}"))?;
+    insert_sessions(conn, plan_id, destination, day, now_db).await
+}
+
+/// The four empty `timesofday` rows of a new day.
+async fn insert_sessions(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+    now_db: &str,
+) -> Result<(), String> {
     for sess in ["morning", "noon", "afternoon", "evening"] {
         conn.execute(
             "INSERT INTO timesofday (plan_id, destination, day_number, session_type, focus, \
@@ -491,6 +502,225 @@ pub async fn insert_variant_day(
         .map_err(|e| format!("timesofday INSERT failed: {e}"))?;
     }
     Ok(())
+}
+
+/// Insert an empty trip day (status `draft`) with its four sessions. `day` must be free.
+/// Writes only; the caller owns the transaction and the audit triad.
+pub async fn insert_main_day(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+    date: &str,
+    day_type: &str,
+    now_db: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO days (plan_id, destination, day_number, date, theme, day_type, status, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, 'draft', ?6)",
+        libsql::params![
+            plan_id.to_string(),
+            destination.to_string(),
+            day,
+            date.to_string(),
+            day_type.to_string(),
+            now_db.to_string()
+        ],
+    )
+    .await
+    .map_err(|e| format!("days INSERT failed: {e}"))?;
+    insert_sessions(conn, plan_id, destination, day, now_db).await
+}
+
+/// One `days` row as the date commands need it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DayRow {
+    pub day: i64,
+    pub date: String,
+    /// `None` = a trip day; otherwise the main day this is a variant of.
+    pub variant_of: Option<i64>,
+}
+
+/// Every day of a destination, variants included, by day number.
+pub async fn list(conn: &Connection, plan_id: &str, destination: &str) -> Result<Vec<DayRow>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT day_number, date, variant_of FROM days \
+             WHERE plan_id = ?1 AND destination = ?2 ORDER BY day_number",
+            libsql::params![plan_id.to_string(), destination.to_string()],
+        )
+        .await
+        .map_err(|e| format!("days list query failed: {e}"))?;
+    let g = |e: libsql::Error| format!("days list decode failed: {e}");
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(g)? {
+        out.push(DayRow {
+            day: row.get(0).map_err(g)?,
+            date: row.get::<Option<String>>(1).map_err(g)?.unwrap_or_default(),
+            variant_of: row.get(2).map_err(g)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Tables whose rows belong to a day through (plan_id, destination, day_number).
+const DAY_TABLES: &[&str] = &[
+    "days",
+    "timesofday",
+    "activities",
+    "session_meals",
+    "session_activities_zh",
+    "day_route_segments",
+    "day_route_segment_via",
+    "day_landmarks",
+    "day_weather_sessions",
+];
+
+/// Give days new numbers, with everything that hangs on them: all `(old, new)` pairs at
+/// once, so a chain like 5->6, 6->7 cannot collide. Voucher and note links move too.
+/// Map images are keyed by number outside this database; the caller purges them.
+pub async fn renumber(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    moves: &[(i64, i64)],
+) -> Result<(), String> {
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let case = |column: &str| {
+        let arms: String = moves.iter().map(|(old, new)| format!(" WHEN {old} THEN {new}")).collect();
+        let olds: Vec<String> = moves.iter().map(|(old, _)| old.to_string()).collect();
+        (format!("CASE {column}{arms} END"), olds.join(","))
+    };
+    let run = |sql: String, with_dest: bool| async move {
+        let mut binds = vec![libsql::Value::Text(plan_id.to_string())];
+        if with_dest {
+            binds.push(libsql::Value::Text(destination.to_string()));
+        }
+        conn.execute(&sql, binds).await.map(|_| ()).map_err(|e| format!("day renumber failed: {e} [{sql}]"))
+    };
+    // Through negative numbers: a primary key never sees two days with one number.
+    let (new, olds) = case("day_number");
+    let scoped = "plan_id = ?1 AND destination = ?2";
+    for (table, scope, with_dest) in DAY_TABLES
+        .iter()
+        .map(|t| (*t, scoped, true))
+        .chain([("plan_document_days", "plan_id = ?1", false)])
+    {
+        run(format!("UPDATE {table} SET day_number = -({new}) WHERE {scope} AND day_number IN ({olds})"), with_dest)
+            .await?;
+        run(format!("UPDATE {table} SET day_number = -day_number WHERE {scope} AND day_number < 0"), with_dest)
+            .await?;
+    }
+    let (new, olds) = case("variant_of");
+    run(format!("UPDATE days SET variant_of = {new} WHERE {scoped} AND variant_of IN ({olds})"), true).await?;
+    let (new, olds) = case("attached_day_number");
+    run(
+        format!(
+            "UPDATE notes SET attached_day_number = {new} WHERE attached_plan_id = ?1 \
+             AND (attached_destination = ?2 OR attached_destination IS NULL) AND attached_day_number IN ({olds})"
+        ),
+        true,
+    )
+    .await
+}
+
+/// Set the date and type of a trip day and of its variants.
+pub async fn set_date_and_type(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    main_day: i64,
+    date: &str,
+    day_type: &str,
+    now_db: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE days SET date = ?1, day_type = ?2, updated_at = ?3 \
+         WHERE plan_id = ?4 AND destination = ?5 AND (day_number = ?6 OR variant_of = ?6)",
+        libsql::params![
+            date.to_string(),
+            day_type.to_string(),
+            now_db.to_string(),
+            plan_id.to_string(),
+            destination.to_string(),
+            main_day
+        ],
+    )
+    .await
+    .map_err(|e| format!("days date update failed: {e}"))?;
+    Ok(())
+}
+
+/// What a day holds, one line each (`noon meal: ...`), for a person to read before it is
+/// deleted. Empty for a blank day.
+pub async fn contents(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+) -> Result<Vec<String>, String> {
+    const W: &str = "plan_id = ?1 AND destination = ?2 AND day_number = ?3";
+    let sql = format!(
+        "SELECT 0 AS o, 0 AS s, 'theme' AS what, COALESCE(NULLIF(theme_zh, ''), theme) AS body FROM days WHERE {W} \
+         UNION ALL SELECT 1, {slot}, session_type || ' focus', COALESCE(NULLIF(focus_zh, ''), focus) FROM timesofday WHERE {W} \
+         UNION ALL SELECT 2, {slot}, session_type || ' transit note', COALESCE(NULLIF(transit_notes_zh, ''), transit_notes) FROM timesofday WHERE {W} \
+         UNION ALL SELECT 3, {slot}, session_type || ' booking note', booking_notes FROM timesofday WHERE {W} \
+         UNION ALL SELECT 4, {slot} * 100 + sort_order, session_type || ' activity', title FROM activities WHERE {W} \
+         UNION ALL SELECT 5, {slot} * 100 + sort_order, session_type || ' meal', meal FROM session_meals WHERE {W} \
+         UNION ALL SELECT 6, sort_order, 'route', from_place || ' -> ' || to_place FROM day_route_segments WHERE {W} \
+         ORDER BY 1, 2",
+        slot = "CASE session_type WHEN 'morning' THEN 0 WHEN 'noon' THEN 1 WHEN 'afternoon' THEN 2 ELSE 3 END",
+    );
+    labelled(conn, &sql, plan_id, destination, day).await
+}
+
+/// Why a day may not be deleted besides a trip record: booked activities, vouchers and
+/// notes filed under it.
+pub async fn commitments(
+    conn: &Connection,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+) -> Result<Vec<String>, String> {
+    labelled(
+        conn,
+        "SELECT 0, sort_order, 'booked activity', title || COALESCE(' (' || NULLIF(booking_ref, '') || ')', '') \
+           FROM activities WHERE plan_id = ?1 AND destination = ?2 AND day_number = ?3 \
+           AND (booking_status = 'booked' OR COALESCE(booking_ref, '') <> '') \
+         UNION ALL SELECT 1, 0, 'document', doc_key FROM plan_document_days WHERE plan_id = ?1 AND day_number = ?3 \
+         UNION ALL SELECT 2, 0, 'note', COALESCE(NULLIF(title, ''), substr(body, 1, 40), id) FROM notes \
+           WHERE attached_plan_id = ?1 AND (attached_destination = ?2 OR attached_destination IS NULL) \
+           AND attached_day_number = ?3 AND deleted_at IS NULL \
+         ORDER BY 1, 2",
+        plan_id,
+        destination,
+        day,
+    )
+    .await
+}
+
+async fn labelled(
+    conn: &Connection,
+    sql: &str,
+    plan_id: &str,
+    destination: &str,
+    day: i64,
+) -> Result<Vec<String>, String> {
+    let mut rows = conn
+        .query(sql, libsql::params![plan_id.to_string(), destination.to_string(), day])
+        .await
+        .map_err(|e| format!("day {day} contents query failed: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+        let what: String = row.get(2).map_err(|e| e.to_string())?;
+        let body: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+        if let Some(body) = body.filter(|b| !b.trim().is_empty()) {
+            out.push(format!("{what}: {}", body.replace('\n', " / ")));
+        }
+    }
+    Ok(out)
 }
 
 /// Delete one day row and every child row it owns (activity_tags first, `days` last).

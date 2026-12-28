@@ -1229,6 +1229,41 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     )
     .await;
     migrate_ota_source_workflow_nav_kind(&conn).await?;
+    // Agency pages `travel fit read` opens, one row per source + destination + product
+    // (`travel fit set-source`). Schema only: the rows are content.
+    exec_create(
+        &conn,
+        r#"CREATE TABLE IF NOT EXISTS fit_sources (
+  source_id TEXT NOT NULL,
+  destination TEXT NOT NULL,
+  product_code TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  url_template TEXT NOT NULL,
+  ready_text TEXT NOT NULL DEFAULT '',
+  reference_only INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  updated_at TEXT,
+  PRIMARY KEY (source_id, destination, product_code)
+)"#,
+    )
+    .await;
+    // Opening hours and closing days per place, shared by every plan (`travel
+    // set-place-hours`, read by `check-hours`). '' = unknown. Schema only.
+    exec_create(
+        &conn,
+        r#"CREATE TABLE IF NOT EXISTS place_hours (
+  place TEXT NOT NULL,
+  hours TEXT NOT NULL DEFAULT '',
+  closed_weekdays TEXT NOT NULL DEFAULT '',
+  closed_holidays TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  checked_on TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  updated_at TEXT,
+  PRIMARY KEY (place)
+)"#,
+    )
+    .await;
     seed_ota_workflow(&conn).await;
     seed_ota_url_param(&conn).await;
     seed_product_type_inputs(&conn).await;
@@ -1253,6 +1288,11 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     add_column(&conn, "ALTER TABLE offers ADD COLUMN offer_key TEXT;").await;
     add_column(&conn, "ALTER TABLE offers ADD COLUMN dedup_key TEXT;").await;
     add_column(&conn, "ALTER TABLE offers ADD COLUMN last_seen_at TEXT;").await;
+    // FIT quote extras (`travel fit save`): the agency's product code, seats left at the
+    // last check, and the page the price was read from.
+    add_column(&conn, "ALTER TABLE offers ADD COLUMN product_code TEXT;").await;
+    add_column(&conn, "ALTER TABLE offers ADD COLUMN seats_left INTEGER;").await;
+    add_column(&conn, "ALTER TABLE offers ADD COLUMN url TEXT;").await;
     exec_lenient(
         &conn,
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_offers_dedup_key ON offers(dedup_key);",

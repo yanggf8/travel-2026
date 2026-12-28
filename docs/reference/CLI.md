@@ -33,6 +33,59 @@ Each view is a separate subcommand — pick one:
 ./bin/travel compare content-depth --plan-id <drill> [--against okinawa-2026]   # read-only depth oracle: 3 depth axes (activities / real meals / routes w/ metadata) compared vs reference + a ZH slot-completeness GATE (aligned with validate publish's ZH gate — eligible day/session = has activities/meals/routes/transit; must all be translated). BETTER = gate PASS + all 3 depth axes >= ref + >=1 strictly >; gate FAIL → SHORT: …, ZH-gate
 ```
 
+## FIT search (agency flight + hotel packages)
+
+No job or claim token. Pages are opened through gwebcdb in a tab of the command's own
+(no `GWEBCDB_AGENT_ID` / `TURSO_*` export needed); you read the text and write down the prices.
+
+```bash
+# 0. The traveller's standing conditions (table global_config; audited). Printed in every header and applied
+#    unless a flag overrides one for that run. A condition that is needed but not stored is an error.
+./bin/travel fit set-conditions [--pax N] [--bed one-large|two-single|any] [--smoking non-smoking|any] [--breakfast none|included|any]
+./bin/travel fit conditions
+#    one-large = one double, queen or king bed; a small (semi) double does not count.
+
+# 1. Register each agency page once per destination (table fit_sources; audited in catalog_runs).
+#    The agency must be in ota_sources (`set-ota-source`), the destination in destination_config.
+./bin/travel fit set-source <source_id> --dest <slug> [--product <code>] --kind product|search|list|form --url "<template>" --ready "<text>" [--reference-only | --not-reference-only] [--note "<text>"]
+./bin/travel fit set-source <source_id> --dest <slug> [--product <code>] --remove
+./bin/travel fit sources [--dest <slug>]
+#    kind: product = one packaged product, page lists its departures | search = dates in the URL
+#          list = an agency's product list | form = dates typed by hand (never opened, always listed)
+#    --url placeholders: {depart} {return} (YYYY-MM-DD) {depart_ymd} {return_ymd} (YYYYMMDD) {nights} {pax} {product} {airline}
+#    {airline} is empty (= every airline) unless --airline <IATA> is given; never fix an airline in the template.
+#    --ready: text that appears only once prices are loaded. On an existing row, omitted flags keep their value.
+
+# 2. Open every registered page for departures --start..--end (one page per date only when the URL has dates).
+./bin/travel fit read --dest <slug> --start 2027-02-26 --end 2027-03-05 --nights 4 [--pax 2] [--source <id,id>] [--airline BR] [--wait 90] [--dry-run]
+#    Each page prints one status: read | not ready | dates do not match | blocked | closed for maintenance |
+#    fill in by hand, plus the `ota show-capture <id>` command for its text. "read" needs the ready text, a price
+#    amount and no loading text. --nights takes 4, 4,5 or 4-6. --dry-run prints the URLs only. Can take up to --wait
+#    seconds per page: run long lists in the background. Exits 1 when no page was read.
+
+# 2b. Settour and StarTravel only: list the direct flights, hotels and rooms, choose one combination on every
+#     date and trip length, and compare the totals the agencies then show.
+./bin/travel fit options --dest <slug> --start 2027-02-08 --end 2027-02-10 --nights 4,5 [--out "長榮 08:20"] [--back "長榮 12:55"] [--hotel "<name>[,<spelling at the other agency>]"] [--pax/--bed/--smoking/--breakfast ..] [--source <id,id>] [--airline BR] [--rows 10] [--wait 90]
+#    --out/--back: words the flight row must contain; omitted = cheapest direct. Without --hotel it lists the
+#    hotels and keeps the agency's own, so the room conditions are not applied. The return list is the one for the
+#    chosen outbound. Row totals are COMPUTED from the list price; the final total is the agency's own.
+#    It stops before any order button. Nothing is saved: read the printed capture, then `fit save`.
+#    Allow a few minutes per date and agency; run it in the background.
+
+# 3. Save what you read (TSV, '-' = stdin; one line per quote; all lines or none).
+./bin/travel fit save --dest <slug> --tsv <path|->
+#    Columns: source departure_date return_date price_per_person (required), url or capture (one required),
+#    product airline flight_outbound flight_return hotel_name seats_left checked_at. '-' = not shown.
+#    seats_left 0 = full/waitlist. Prices are TWD per person. `capture` fills url and checked_at.
+#    Same price again updates seats + check time; a new price is a new offer and replaces the old one in compare.
+
+# 4. Compare: cheapest total first, full ones last, with leave days, and the agencies that have no quote yet.
+./bin/travel fit compare --start 2027-02-26 --end 2027-03-05 [--dest <slug>] [--pax 2]
+#    --pax defaults to the standing condition.
+#    Leave days need that year in the `holidays` table (`db fetch holidays <csv-url>`); a missing year is an error.
+#    The printed offer id goes into `set-fit-offer` to put a quote on the dashboard.
+```
+
 ## Scraping
 
 The Python scrapers (`scraper:*`, `scrape_date_range.py`, `scrape_google_flights.py`, …) are
@@ -184,6 +237,12 @@ The trip dashboard is a Cloudflare Worker (`workers/trip-dashboard-rs/`, **Rust*
                                                    # Chinese display name of a route stop ("Karasuma-Oike" → 烏丸御池站) in
                                                    # place_names_zh. The ZH page shows it in map legends and route lines at
                                                    # once (no re-snapshot); the stored label stays, geocoding is keyed on it.
+./bin/travel set-place-hours "<place>" [--hours "11:00-15:00,17:00-21:00"|unknown] [--closed Wed,Thu|none|unknown]
+    [--holidays open|closed|unknown] [--source <url>] [--checked YYYY-MM-DD] [--note "<text>"] | "<place>" --remove
+./bin/travel list-place-hours                      # Opening hours, closing weekdays and public-holiday closing in place_hours, one row
+                                                   # per place for all plans, read by check-hours. <place> = the name after `map:` in a
+                                                   # meal, or an activity title (either side of ｜); check-hours prints the name to use.
+                                                   # A flag left out keeps its value; never set = unknown, and unknown is never open.
 ./bin/travel set-place-geocode "<place>" --lat N --lon N (--dest <slug> | --context "<ctx>")
                                                    # Manually pin a segment place label Nominatim cannot resolve (e.g. a Chinese
                                                    # name in Japan). Writes the exact route_place_geocodes key snapshot-maps
@@ -232,7 +291,26 @@ Only activities linked to a POI with lat/lon appear on the maps; non-place lines
 ./bin/travel set-fit-offer <offer-id> [--order N] | <offer-id> --remove | <offer-id> --booked | <offer-id> --not-booked | --list [--dest <slug>] [--plan-id <id>]    # curate WHICH package offers the dashboard FIT comparison lists (plan_fit_offers); the worker no longer hardcodes agency/hotel filters. The offer must be a `package` offer for the plan's destination (fail-loud otherwise). --order sets card order (default: append); price sort still applies on the page. --booked marks an already-listed offer as the FIT actually booked (plan_fit_offers.booked=1) — use it when the plan was booked via set-flight/set-hotel with no plan_offer_selection row; the dashboard then shows 已訂 FIT 方案 with only that offer, its 班機/酒店 rows from the plan's real flight_legs/hotels and no quote price (put the real price in the set-fit-note text). At most one booked FIT per plan+destination: --booked unmarks any other and prints which. --not-booked unmarks. An offer not in the list fails loud; re-marking is a no-op (no audit row). Writes are audited (fit_offer_added/removed/booked/unbooked); --list is read-only and tags the booked row `[booked]`. State the selection criteria in the section paragraph via set-fit-note. `validate data` WARNs when P4 is booked with a FIT list but no booked marker or matching selection, and when a FIT is marked booked while P4 is not.
 ./bin/travel mark-plan-deleted <plan_id> [--force]    # soft-delete a plan (sets deleted_at; data retained; `db cleanup-deleted` wipes). plan_id POSITIONAL.
 ./bin/travel copy-plan <src_plan_id> <dst_plan_id> [--dry-run]    # copy a plan to a new plan id in ONE transaction (all or nothing) — the rename path is copy-plan then `mark-plan-deleted <src> [--force]`. Copies every plan_id table (discovered live), the booking ledger (booking_key prefix `<src_trip>:` → `<dst_trip>:`, trip_id rewritten) and activity_tags; activities and operation_runs get fresh ids and every activity-id reference is remapped (plan_event_data values, booking-key segments, tags). SKIPS map_artifacts / map_legend_stops / plan_map_snapshots (re-run `snapshot-maps --plan-id <dst>`) and plan_share_tokens (mint with `share-token --plan-id <dst>`). dst must match `^[a-z0-9]+(-[a-z0-9]+)*$` and be empty everywhere (incl. its trip id in the booking ledger). dst gets version src+1 and one copy-plan operation_runs row; src is not written. --dry-run prints per-table counts and writes nothing. Both ids POSITIONAL.
-./bin/travel set-dates 2026-02-13 2026-02-17    # also moves every itinerary day so Day 1 = the start date
+./bin/travel set-dates <start> <end> [reason] [--add-at <day>] [--drop-days <day,day>]
+                                                   # Moves every itinerary day so Day 1 = <start>. One transaction, one audit row.
+                                                   # Longer range: the missing days are added empty (four sessions) before the last day,
+                                                   # or at --add-at N. Shorter range: prints what every day holds, writes nothing and
+                                                   # exits 1 until --drop-days names the days; their variants go with them.
+                                                   # Refused: dropping a day with a trip record, a booked activity, a voucher or a note;
+                                                   # renumbering a day with a trip record. One day only: end date +1 with --add-at N,
+                                                   # or -1 with --drop-days N. Map images of renumbered days are deleted (snapshot-maps).
+                                                   # Afterwards it lists what to read again: texts naming a date or weekday, flights /
+                                                   # hotel / bookings on other dates, FIT quotes and notes, maps, closed places. It
+                                                   # rewrites no text.
+./bin/travel check-hours [--dest <slug>] [--plan-id <id>]
+                                                   # Every activity and meal (main and backup) on its date: open | PARTLY | CLOSED |
+                                                   # HOLIDAY? (public holiday, closing unknown) | no data. Only `open` means open.
+                                                   # Facts come from set-place-hours; an activity without a record still reads
+                                                   # `Hours:` / `Closed:` in its notes. Holidays are those of the destination's country
+                                                   # (currency JPY = japan, TWD = taiwan). Exits 1 on PARTLY, CLOSED or HOLIDAY?.
+./bin/travel db fetch holidays <csv-url>          # Official calendars, told apart by the file header (a WRITE). Japan:
+                                                   #   https://www8.cao.go.jp/chosei/shukujitsu/syukujitsu.csv (this year on, holidays only)
+                                                   #   Taiwan: the CSV link on https://data.gov.tw/dataset/14718
 ./bin/travel select-offer <offer-id> <date>
 ./bin/travel clear-offer [--dest slug] [--plan-id <id>]    # undo select-offer: delete the destination's plan_offer_selection row (the agency fell through / booked elsewhere) so the dashboard stops showing it as the selected package. NO cascade — P3/P4, flight_legs, hotels stay; it prints how many rows still say populated_from=package:<offer> so you can re-stamp them. Fail-loud when nothing is selected. Audited.
 ./bin/travel set-flight <outbound|return> [--flight MM024] [--airline "..."] [--airline-code MM] [--from TPE] [--dep HH:MM] [--dep-terminal T1] [--to KIX] [--arr HH:MM] [--arr-terminal T2] [--date YYYY-MM-DD] [--booked-date YYYY-MM-DD] [--source <provenance>] [--dest slug]    # ingest-known flight leg (no cascade). --airline/--airline-code/--booked-date/--source are shared and written to BOTH legs. --source sets flight_legs.populated_from (e.g. booking:liontravel_<order>) — without it a manual overwrite after select-offer keeps claiming package:<offer>.

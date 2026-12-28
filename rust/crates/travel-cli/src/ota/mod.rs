@@ -1,8 +1,8 @@
 mod claim;
-mod common;
+pub(crate) mod common;
 mod enqueue;
 mod observations;
-mod run;
+pub(crate) mod run;
 mod show_capture;
 mod write_offers;
 

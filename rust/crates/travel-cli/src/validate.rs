@@ -1645,7 +1645,8 @@ async fn validate_holiday_calendars(issues: &mut Vec<Issue>) {
             "SELECT country, year, COUNT(*) AS day_count, \
              SUM(CASE WHEN is_holiday = 2 AND name IS NOT NULL THEN 1 ELSE 0 END) AS named_holidays, \
              MIN(source_url) AS source_url, \
-             MIN(fetched_at) AS fetched_at \
+             MIN(fetched_at) AS fetched_at, \
+             SUM(CASE WHEN is_holiday = 2 THEN 0 ELSE 1 END) AS workdays \
              FROM holidays GROUP BY country, year ORDER BY country, year",
             (),
         )
@@ -1673,9 +1674,11 @@ async fn validate_holiday_calendars(issues: &mut Vec<Issue>) {
         let named_holidays: i64 = row.get(3).unwrap_or(0);
         let source_url: Option<String> = row.get(4).ok();
         let fetched_at: Option<String> = row.get(5).ok();
+        let workdays: i64 = row.get(6).unwrap_or(0);
         let year_str = year.to_string();
 
-        if day_count < 365 {
+        // Japan's official list holds the holidays only; Taiwan's has every day of the year.
+        if !(day_count >= 365 || workdays == 0 && day_count == named_holidays) {
             issues.push(Issue {
                 category: "holidays".to_string(),
                 severity: Severity::Warning,
