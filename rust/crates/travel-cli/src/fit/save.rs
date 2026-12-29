@@ -6,6 +6,7 @@ use crate::cascade::common::{begin_immediate, finish_tx};
 use crate::catalog_audit::record_catalog_run;
 use crate::db;
 use crate::ota::common::{self, now_iso, offer_row_id};
+use libsql::Connection;
 use std::collections::{HashMap, HashSet};
 use travel_db::repo::offers::{self, OfferRow, QuoteExtras};
 use travel_db::repo::{captures, fit_sources};
@@ -29,21 +30,21 @@ pub const COLUMNS: &[&str] = &[
 const REQUIRED: &[&str] = &["source", "departure_date", "return_date", "price_per_person"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Quote {
-    source: String,
-    product: String,
-    departure_date: String,
-    return_date: String,
-    nights: i64,
-    price_per_person: i64,
-    airline: Option<String>,
-    flight_outbound: Option<String>,
-    flight_return: Option<String>,
-    hotel_name: Option<String>,
-    seats_left: Option<i64>,
-    url: Option<String>,
-    capture: Option<String>,
-    checked_at: Option<String>,
+pub(super) struct Quote {
+    pub(super) source: String,
+    pub(super) product: String,
+    pub(super) departure_date: String,
+    pub(super) return_date: String,
+    pub(super) nights: i64,
+    pub(super) price_per_person: i64,
+    pub(super) airline: Option<String>,
+    pub(super) flight_outbound: Option<String>,
+    pub(super) flight_return: Option<String>,
+    pub(super) hotel_name: Option<String>,
+    pub(super) seats_left: Option<i64>,
+    pub(super) url: Option<String>,
+    pub(super) capture: Option<String>,
+    pub(super) checked_at: Option<String>,
 }
 
 fn parse_tsv(raw: &str) -> Result<Vec<Quote>, String> {
@@ -180,11 +181,21 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     } else {
         std::fs::read_to_string(&path).map_err(|e| format!("failed to read {path}: {e}"))?
     };
-    let mut quotes = parse_tsv(&raw)?;
+    let quotes = parse_tsv(&raw)?;
 
     let conn = db::connect_write().await?;
-    require_destination(&conn, &dest).await?;
-    let registered = fit_sources::list(&conn, Some(&dest)).await?;
+    store(&conn, &dest, quotes).await?;
+    Ok(())
+}
+
+/// Check and write the quotes together; prints one line each and returns their offer ids.
+pub(super) async fn store(
+    conn: &Connection,
+    dest: &str,
+    mut quotes: Vec<Quote>,
+) -> Result<Vec<String>, String> {
+    require_destination(conn, dest).await?;
+    let registered = fit_sources::list(conn, Some(dest)).await?;
     let now = now_iso();
     let mut identities = HashSet::new();
     for q in &mut quotes {
@@ -196,7 +207,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             ));
         }
         if let Some(id) = &q.capture {
-            let capture = captures::get(&conn, id)
+            let capture = captures::get(conn, id)
                 .await?
                 .ok_or_else(|| format!("capture '{id}' not found"))?;
             if capture.source_id != q.source {
@@ -216,7 +227,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         let identity = offers::quote_identity([
             &q.source,
             &q.product,
-            &dest,
+            dest,
             &q.departure_date,
             &q.return_date,
             &text(&q.hotel_name),
@@ -232,14 +243,16 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
-    begin_immediate(&conn, "fit save").await?;
+    begin_immediate(conn, "fit save").await?;
     let outcome = async {
         let mut lines = Vec::new();
+        let mut ids = Vec::new();
         let mut new = 0;
         for q in &quotes {
-            let (row, extras) = to_offer(q, &dest, q.checked_at.as_deref().unwrap_or(&now));
-            let inserted = offers::save_quote(&conn, &row, &extras).await?.inserted == 1;
+            let (row, extras) = to_offer(q, dest, q.checked_at.as_deref().unwrap_or(&now));
+            let inserted = offers::save_quote(conn, &row, &extras).await?.inserted == 1;
             new += usize::from(inserted);
+            ids.push(row.id.clone());
             // An unchanged quote keeps the id it was first stored under.
             lines.push(format!(
                 "{} | {} to {} | TWD {} per person | {}",
@@ -251,16 +264,16 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             ));
         }
         let summary = format!("{dest}: {} quote(s), {new} new", quotes.len());
-        record_catalog_run(&conn, "fit save", &summary).await?;
-        Ok((lines, summary))
+        record_catalog_run(conn, "fit save", &summary).await?;
+        Ok((lines, ids, summary))
     }
     .await;
-    let (lines, summary) = finish_tx(&conn, "fit save", outcome).await?;
+    let (lines, ids, summary) = finish_tx(conn, "fit save", outcome).await?;
     for line in lines {
         println!("{line}");
     }
     println!("Saved {summary}");
-    Ok(())
+    Ok(ids)
 }
 
 #[cfg(test)]

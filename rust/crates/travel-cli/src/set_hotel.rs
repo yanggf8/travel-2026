@@ -32,6 +32,9 @@ struct HotelInput {
     address: Option<String>,
     /// `--phone <text>` → hotels.phone (dashboard 常用資訊, `tel:` link).
     phone: Option<String>,
+    /// `--lat/--lon` → the map pin stored under the hotel's name.
+    lat: Option<f64>,
+    lon: Option<f64>,
 }
 
 pub async fn run(
@@ -39,8 +42,14 @@ pub async fn run(
     plan_id: String,
 ) -> Result<(), String> {
     let input = parse_args(args)?;
+    let given = match (input.lat, input.lon) {
+        (Some(lat), Some(lon)) => Some((lat, lon)),
+        (None, None) => None,
+        _ => return Err("--lat and --lon must be given together".to_string()),
+    };
 
-    if input.name.is_none()
+    if given.is_none()
+        && input.name.is_none()
         && input.access.is_empty()
         && input.check_in.is_none()
         && input.notes.is_none()
@@ -48,7 +57,7 @@ pub async fn run(
         && input.address.is_none()
         && input.phone.is_none()
     {
-        eprintln!("Error: set-hotel requires at least one of --name, --access, --check-in, --note, --source, --address, --phone");
+        eprintln!("Error: set-hotel requires at least one of --name, --access, --check-in, --note, --source, --address, --phone, --lat with --lon");
         eprintln!("Example: set-hotel --dest kyoto_2026 --name \"APA Hotel Kyoto Ekimae\" --check-in 2026-02-24 --access \"JR Kyoto Station 3min\"");
         std::process::exit(1);
     }
@@ -91,9 +100,24 @@ pub async fn run(
         println!("   Phone: {p}");
     }
 
+    let old_name = hotels::name(&conn, &plan_id, &destination).await?;
+    let pin_name = input.name.clone().or_else(|| old_name.clone());
+    if given.is_some() && pin_name.is_none() {
+        return Err("--lat/--lon pin the hotel's name, and no name is stored yet; add --name".to_string());
+    }
     match execute(&conn, &plan_id, &destination, &input).await {
         Ok(_) => {
             println!("✅ Hotel updated");
+            if let Some(name) = pin_name.filter(|_| input.name.is_some() || given.is_some()) {
+                let pin = crate::hotel_pin::settle(
+                    &conn, &plan_id, &destination, old_name.as_deref(), &name, given,
+                )
+                .await
+                .map_err(|e| format!("the hotel is saved, but its map pin is not: {e}"))?;
+                if let Some(line) = crate::hotel_pin::line(&pin, &name, &destination) {
+                    println!("{line}");
+                }
+            }
             Ok(())
         }
         Err(e) => {
@@ -152,6 +176,21 @@ fn parse_args(args: &[String]) -> Result<HotelInput, String> {
                     return Err(format!("--phone {v:?} has no digits (expected e.g. \"+81-75-000-0000\")"));
                 }
                 input.phone = Some(v.trim().to_string());
+                i += 2;
+            }
+            flag @ ("--lat" | "--lon") => {
+                let raw = arg_value(args, i, flag)?;
+                let limit = if flag == "--lat" { 90.0 } else { 180.0 };
+                let value = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.abs() <= limit && *v != 0.0)
+                    .ok_or_else(|| format!("{flag} is not a usable coordinate: {raw}"))?;
+                if flag == "--lat" {
+                    input.lat = Some(value);
+                } else {
+                    input.lon = Some(value);
+                }
                 i += 2;
             }
             // `--dest <slug>` is advertised in the Example and consumed

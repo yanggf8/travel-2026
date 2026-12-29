@@ -28,6 +28,7 @@ pub mod plan_offers;
 pub mod plan_copy;
 pub mod plan_documents;
 pub mod plan_schema;
+pub mod plan_text;
 pub mod origin;
 pub mod ota_attempts;
 pub mod ota_jobs;

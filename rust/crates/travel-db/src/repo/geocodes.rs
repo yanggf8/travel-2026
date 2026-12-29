@@ -40,3 +40,20 @@ pub async fn upsert_manual(
     .await
     .map_err(|e| format!("route_place_geocodes manual upsert failed: {e}"))
 }
+
+/// The stored coordinate under a query key; `None` when there is no row or it holds a failure.
+pub async fn coords(conn: &Connection, query_key: &str) -> Result<Option<(f64, f64)>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT lat, lon FROM route_place_geocodes \
+             WHERE query_key = ?1 AND lat IS NOT NULL AND lon IS NOT NULL",
+            libsql::params![query_key.to_string()],
+        )
+        .await
+        .map_err(|e| format!("route_place_geocodes read failed: {e}"))?;
+    let Some(r) = rows.next().await.map_err(|e| format!("route_place_geocodes row failed: {e}"))? else {
+        return Ok(None);
+    };
+    let col = |i| r.get::<f64>(i).map_err(|e| format!("route_place_geocodes column {i}: {e}"));
+    Ok(Some((col(0)?, col(1)?)))
+}

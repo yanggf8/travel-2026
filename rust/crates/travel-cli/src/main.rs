@@ -14,11 +14,12 @@ mod db_query_offers;
 mod db_status;
 mod db_token_status;    // db token-status (diagnose Turso credential resolution)
 mod destination_ref;
-mod fit; // fit set-conditions/conditions/set-source/sources/read/options/save/compare — agency FIT search
+mod fit; // fit set-conditions/conditions/set-source/sources/read/options/save/compare/book — agency FIT search
 mod fit_view;
 mod flights;
 mod flow_decision; // flow-decision — audited stage entry/skip/mode recorder (F6)
 mod freshness;
+mod hotel_pin;
 mod import_offers;
 mod leave;
 mod offers;
@@ -468,7 +469,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         [cmd, rest @ ..] if cmd == "set-hotel" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
-                println!("Usage:\n  travel set-hotel [--dest slug] [--name \"Hotel Name\"] [--check-in YYYY-MM-DD] [--access \"route1 | route2\"] [--note \"...\"] [--source <provenance>] [--address \"<text>\"] [--phone \"<text>\"]\n  --address / --phone: the booked hotel's address and phone, shown on the dashboard 常用資訊 card (arrival card / customs form; phone as a tel: link). Needs `travel db migrate` once (hotels.address / hotels.phone).");
+                println!("Usage:\n  travel set-hotel [--dest slug] [--name \"Hotel Name\"] [--check-in YYYY-MM-DD] [--access \"route1 | route2\"] [--note \"...\"] [--source <provenance>] [--address \"<text>\"] [--phone \"<text>\"] [--lat N --lon N]\n  A new --name keeps the old map pin when it is clearly the same hotel, and warns when the new name has no pin; --lat/--lon set it.\n  --address / --phone: the booked hotel's address and phone, shown on the dashboard 常用資訊 card (arrival card / customs form; phone as a tel: link). Needs `travel db migrate` once (hotels.address / hotels.phone).");
                 return Ok(());
             }
             let plan_id = plan_resolver::resolve_plan_id(rest).await?;
@@ -1267,7 +1268,7 @@ SHOP / OFFERS\n\
   add-offer | add-besttour-offer | add-lifetour-offer | update-offer | select-offer\n\
   shaping-init | shaping-compare | shaping-adopt | shaping-baseline | shaping-export | shaping-import\n\
   query-tour-group-offers | import-tour-group-offers | compare-offers | search-offers\n\
-  fit {{set-conditions|conditions|set-source|sources|read|options|save|compare}}  Agency flight+hotel packages: open every registered agency page for a range of departure dates, save the quotes read, compare them; options drives Settour and StarTravel to list flights, hotels and rooms\n\
+  fit {{set-conditions|conditions|set-source|sources|read|options|save|compare|book}}  Agency flight+hotel packages: open every registered agency page for a range of departure dates, save the quotes read, compare them, book writes the placed order into its plan; options drives Settour and StarTravel to list flights, hotels and rooms\n\
   ota {{enqueue|claim|heartbeat|finish|reap-stale|run|write-offers|observations|show-capture}}\n\
 \n\
 VALIDATE / CHECKS\n\

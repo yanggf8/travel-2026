@@ -6,11 +6,13 @@
 //!   `compare`                 the quotes side by side, plus the agencies still missing
 //!   `options`                 at the agencies it can drive: every flight, hotel and room,
 //!                             and the agency's own total for one choice on every date
+//!   `book`                    write the order that was placed into its plan
 //!   `set-conditions` / `conditions`  the traveller's standing conditions
 //!
 //! The agent is the parser: no offer is extracted from a page and stored. `options` reads
 //! list rows only to print them and to pick the one to click.
 
+mod book;
 mod browser;
 mod compare;
 mod conditions;
@@ -38,6 +40,12 @@ const USAGE: &str = "Usage:
       [--source <id,id>] [--airline <IATA>] [--rows N] [--wait <seconds>]
   travel fit save --dest <slug> --tsv <path|->
   travel fit compare --start <date> --end <date> [--dest <slug>] [--pax N]
+  travel fit book --plan-id <id> --source <source_id> --order <number> --total <TWD, all travellers>
+      --url <agency page> --airline \"<name>\" --out \"BR132 TPE/T2 08:20 KIX/T1 11:55\"
+      --back \"BR129 KIX/T1 18:10 TPE/T2 20:25\" --hotel \"<name>\" [--booked-date <date>] [--pax N]
+      [--room-zh <text>] [--room-en <text>] [--address <text>] [--phone <text>] [--lat N --lon N]
+      [--hotel-note <text>] [--note-zh <text>] [--note-en <text>]
+      [--ticket <pdf>]... [--voucher <pdf>] [--dest <slug>] [--dry-run]
 
   --start/--end are DEPARTURE dates (YYYY-MM-DD), both included.";
 
@@ -58,6 +66,10 @@ pub async fn dispatch(args: &[String]) -> Result<(), String> {
         "read" => read::run(rest).await,
         "save" => save::run(rest).await,
         "compare" => compare::run(rest).await,
+        "book" => {
+            let plan_id = crate::plan_resolver::resolve_plan_id(rest).await?;
+            book::run(rest, plan_id).await
+        }
         other => Err(format!("unknown fit subcommand: {other}\n{USAGE}")),
     }
 }

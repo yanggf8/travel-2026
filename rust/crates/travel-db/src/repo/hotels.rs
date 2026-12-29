@@ -202,3 +202,19 @@ pub async fn replace_from_offer(
     }
     Ok(())
 }
+
+/// The destination's stored hotel name; `None` when there is no row or no name.
+pub async fn name(conn: &Connection, plan_id: &str, destination: &str) -> Result<Option<String>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT COALESCE(name, '') FROM hotels WHERE plan_id = ?1 AND destination = ?2",
+            libsql::params![plan_id.to_string(), destination.to_string()],
+        )
+        .await
+        .map_err(|e| format!("hotels name read failed: {e}"))?;
+    let Some(r) = rows.next().await.map_err(|e| format!("hotels name row failed: {e}"))? else {
+        return Ok(None);
+    };
+    let name: String = r.get(0).map_err(|e| format!("hotels name column failed: {e}"))?;
+    Ok((!name.trim().is_empty()).then_some(name))
+}
