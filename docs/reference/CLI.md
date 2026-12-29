@@ -41,9 +41,9 @@ No job or claim token. Pages are opened through gwebcdb in a tab of the command'
 ```bash
 # 0. The traveller's standing conditions (table global_config; audited). Printed in every header and applied
 #    unless a flag overrides one for that run. A condition that is needed but not stored is an error.
-./bin/travel fit set-conditions [--pax N] [--bed one-large|two-single|any] [--smoking non-smoking|any] [--breakfast none|included|any]
+./bin/travel fit set-conditions [--pax N] [--bed one-large|one-king|two-single|any] [--smoking non-smoking|any] [--breakfast none|included|any]
 ./bin/travel fit conditions
-#    one-large = one double, queen or king bed; a small (semi) double does not count.
+#    one-large = one double, queen or king bed; a small (semi) double does not count. one-king = a king bed only.
 
 # 1. Register each agency page once per destination (table fit_sources; audited in catalog_runs).
 #    The agency must be in ota_sources (`set-ota-source`), the destination in destination_config.
@@ -63,12 +63,13 @@ No job or claim token. Pages are opened through gwebcdb in a tab of the command'
 #    amount and no loading text. --nights takes 4, 4,5 or 4-6. --dry-run prints the URLs only. Can take up to --wait
 #    seconds per page: run long lists in the background. Exits 1 when no page was read.
 
-# 2b. Settour and StarTravel only: list the direct flights, hotels and rooms, choose one combination on every
+# 2b. Settour, StarTravel and Lion (its registered product page) only: list the direct flights, hotels and rooms, choose one combination on every
 #     date and trip length, and compare the totals the agencies then show.
 ./bin/travel fit options --dest <slug> --start 2027-02-08 --end 2027-02-10 --nights 4,5 [--out "長榮 08:20"] [--back "長榮 12:55"] [--hotel "<name>[,<spelling at the other agency>]"] [--pax/--bed/--smoking/--breakfast ..] [--source <id,id>] [--airline BR] [--rows 10] [--wait 90]
 #    --out/--back: words the flight row must contain; omitted = cheapest direct. Without --hotel it lists the
 #    hotels and keeps the agency's own, so the room conditions are not applied. The return list is the one for the
 #    chosen outbound. Row totals are COMPUTED from the list price; the final total is the agency's own.
+#    Lion lists an outbound with its return as one row, and its room rows state the free-cancellation date.
 #    It stops before any order button. Nothing is saved: read the printed capture, then `fit save`.
 #    Allow a few minutes per date and agency; run it in the background.
 

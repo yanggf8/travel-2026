@@ -27,7 +27,7 @@ const USAGE: &str = "Usage:
       --url <template> --ready <text> [--reference-only | --not-reference-only] [--note <text>]
   travel fit set-source <source_id> --dest <slug> [--product <code>] --remove
   travel fit sources [--dest <slug>]
-  travel fit set-conditions [--pax N] [--bed one-large|two-single|any]
+  travel fit set-conditions [--pax N] [--bed one-large|one-king|two-single|any]
       [--smoking non-smoking|any] [--breakfast none|included|any]
   travel fit conditions
   travel fit read --dest <slug> --start <date> --end <date> --nights <N|N,N|N-N> [--pax N]

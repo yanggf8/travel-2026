@@ -6,7 +6,7 @@
 //! are printed as the page words them. Nothing is saved: the last page of each combination is
 //! captured, and the agent reads it and uses `fit save`.
 
-use super::browser::{js_list, js_str, Browser, Opened, LOADING_TEXTS, MAINTENANCE_PAGES};
+use super::browser::{js_list, js_str, Browser, Opened, LOADING_TEXTS, MAINTENANCE_PAGES, NO_DIALOGS};
 use super::conditions::{Conditions, ALL};
 use super::read::{judge_dates, Page, Search, Status, DEFAULT_WAIT_SECS};
 use super::rooms::{judge, Fit};
@@ -29,7 +29,11 @@ const TOTAL_SECS: u64 = 15;
 /// Every button text this command may click.
 const BUTTONS: &[&str] = &[
     "更改航班", "更改飯店", "更改房型", "更換", "更換房型", "選擇", "不換飯店", "不換房型", "確定更換",
+    "更換航班", "更換飯店", "查看此飯店房型", "展開更多", "確認更換",
 ];
+/// List prices are rounded per person, the shown total is not.
+const ROUNDING: i64 = 10;
+const LION: &str = "liontravel";
 
 /// What a list's amounts mean.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +69,7 @@ struct Site {
     /// JS: the party total shown on the main page, or null.
     total_js: &'static str,
     /// The block of the main page that names the chosen flights, hotel and room.
+    /// Empty = the whole page.
     chosen: &'static str,
     flight_rows: &'static str,
     /// How a direct flight is marked, as a whole field of the row.
@@ -103,6 +108,19 @@ const SITES: &[Site] = &[
         hotel_basis: Basis::PartyDiff,
         room_group: ".item-hotel-option",
         room_rows: ".item-hotel-option .item-room-option",
+    },
+    Site {
+        // A product page; one row of its flight list is an outbound with its return.
+        source_id: LION,
+        total_js: "(body.match(/總金額\\(含稅\\)TWD(\\d{1,3}(?:,\\d{3})+)/)||[])[1]",
+        chosen: "",
+        flight_rows: ".products-container .single-product",
+        direct: "",
+        flight_basis: Basis::PersonDiff,
+        hotel_rows: ".single-hotel",
+        hotel_basis: Basis::PartyDiff,
+        room_group: "",
+        room_rows: ".single-hotel .single-room",
     },
 ];
 
@@ -156,11 +174,11 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     let (driven, by_reading): (Vec<&FitSource>, Vec<&FitSource>) = all
         .iter()
         .filter(|s| search.wants(s))
-        .partition(|s| s.kind == "search" && site(&s.source_id).is_some());
+        .partition(|s| (s.kind == "search" || s.source_id == LION) && site(&s.source_id).is_some());
     if driven.is_empty() {
         let known: Vec<&str> = SITES.iter().map(|s| s.source_id).collect();
         return Err(format!(
-            "no agency here that `fit options` can drive (it knows {}, registered as --kind search); \
+            "no agency here that `fit options` can drive (it knows {}; all but {LION} must be --kind search); \
              use `travel fit read`",
             known.join(", ")
         ));
@@ -268,6 +286,14 @@ fn comparison(done: &[(&Page, Result<Choice, String>)], want: &Want, adults: i64
     out
 }
 
+/// JS: `turn(n)` shows page n of Lion's flight list and waits until all its rows are drawn;
+/// needs `rows` and `rowText`.
+const TURN_PAGE: &str = "const turn=async n=>{const g=vm.pager();\
+    const full=n<g.PageCount?g.PageSize:g.TotalItemCount-(g.PageCount-1)*g.PageSize;\
+    const was=g.PageNumber===n?null:rows()[0]&&rowText(rows()[0]);if(was!==null)vm.ChangePage(n);\
+    for(let i=0;i<50;i++){await new Promise(f=>setTimeout(f,200));const r=rows();\
+    if(vm.pager().PageNumber===n&&r.length===full&&rowText(r[0])!==was)return true}return false};";
+
 struct Driver<'a> {
     browser: &'a mut Browser,
     site: &'static Site,
@@ -294,28 +320,39 @@ impl Driver<'_> {
         let before = self.total()?;
         println!("    opened   TWD {} for {} with the agency's own choice", locale(before), self.adults);
 
-        // Flights. The return list depends on the outbound chosen.
-        if settour {
-            self.press("button", "更改航班", 0)?;
-        } else {
-            self.press("aside .ticket-item a", "更換", 0)?;
-        }
         let basis = self.site.flight_basis;
-        let out = self.pick_flight("out", before, basis, &want.out)?;
-        self.click_row(&out)?;
-        let back = self.pick_flight("back", before, basis, &want.back)?;
-        self.click_row(&back)?;
+        let lion = self.site.source_id == LION;
+        // Both legs as the page words them, and the row that carries the price.
+        let (out, back, priced) = if lion {
+            let pair = self.pick_pair(before, want)?;
+            let (out, back) = legs(&pair.text).ok_or("the flight row does not have two legs")?;
+            (out, back, pair)
+        } else {
+            // The return list depends on the outbound chosen.
+            if settour {
+                self.press("button", "更改航班", 0)?;
+            } else {
+                self.press("aside .ticket-item a", "更換", 0)?;
+            }
+            let out = self.pick_flight("out", before, basis, &want.out)?;
+            self.click_row(&out)?;
+            let back = self.pick_flight("back", before, basis, &want.back)?;
+            self.click_row(&back)?;
+            (out.text, back.text.clone(), back)
+        };
         self.back_to_main()?;
-        let mut expected = basis.total(amount_of(&back)?, before, self.adults);
+        let mut expected = basis.total(amount_of(&priced)?, before, self.adults);
         let mut warnings = Vec::new();
         let mut total = self.settled_total(expected)?;
         let mut hotel = "the agency's own hotel".to_string();
         let mut room = "room conditions not applied".to_string();
 
         // Hotel and room.
-        let mut hotel_name = None;
+        let (mut hotel_name, mut room_name) = (None, None);
         if settour {
             self.press("button", "更改飯店", 0)?;
+        } else if lion {
+            self.press("button", "更換飯店", 0)?;
         }
         let list = self.list(self.site.hotel_rows, false)?;
         if want.hotel.is_empty() {
@@ -324,40 +361,73 @@ impl Driver<'_> {
                 // Leaves the list with the hotel unchanged.
                 self.press("button", "不換飯店", 0)?;
                 self.back_to_main()?;
+            } else if lion {
+                self.press(".confirm-button", "確認更換", 0)?;
+                self.back_to_main()?;
             }
         } else {
             let row = one_hotel(&list, &want.hotel)?;
             let name = want.hotel.iter().find(|n| has_name(&row.text, n)).cloned().unwrap_or_default();
             println!("    hotels   {} listed; chosen: {}", list.len(), shown(&row.text));
             self.open_rooms(&row)?;
-            let rooms = self.list(self.site.room_rows, true)?;
+            let mut rooms = self.list(self.site.room_rows, !lion)?;
+            for r in rooms.iter_mut().filter(|r| r.amount.is_none() && has_field(&r.text, "已選")) {
+                r.amount = Some(0); // the room the page already has
+            }
             let (picked, unstated) = best_room(&rooms, conditions)?;
             self.print_rooms(&rooms, total, conditions, &picked);
             if !unstated.is_empty() {
                 warnings.push(format!("the room row does not state: {}", unstated.join(", ")));
             }
             expected = self.site.hotel_basis.total(amount_of(&picked)?, total, self.adults);
-            self.click_row(&picked)?;
+            if !has_field(&picked.text, "已選") {
+                self.click_row(&picked)?;
+            }
+            if lion {
+                // The rates fold away; the hotel's own row then names the room.
+                let title = hotel_title(&picked.text);
+                let taken = format!(
+                    "all('.single-hotel').some(e=>flat(e).includes('已選擇')&&flat(e).includes({}))",
+                    js_str(&title)
+                );
+                self.wait_for(&taken, "the chosen room")?;
+                self.press(".confirm-button", "確認更換", 0)?;
+                room_name = Some(title);
+            }
             self.back_to_main()?;
-            total = self.settled_total(expected)?;
             hotel = hotel_title(&row.text);
             room = shown(&picked.text);
             hotel_name = Some(name);
         }
-        if (total - expected).abs() > self.adults {
+        // The page must show what was chosen, or the total is for something else.
+        let mut wanted: Vec<String> = [&out, &back].iter().flat_map(|leg| times(leg)).collect();
+        wanted.extend(hotel_name);
+        wanted.extend(room_name);
+        let started = Instant::now();
+        loop {
+            let chosen = match self.site.chosen {
+                "" => self.eval("flat(document.body)")?,
+                block => self.eval(&format!("all({}).map(flat).join(' | ')", js_str(block)))?,
+            };
+            let Some(gone) = wanted.iter().find(|w| !has_name(&chosen, w)) else { break };
+            // Lion empties the page for some seconds while it reprices.
+            if started.elapsed().as_secs() >= TOTAL_SECS {
+                return Err(format!("the page does not show the chosen {gone}, so its total was not used"));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        // The total read before that may be the one of the previous choice.
+        total = self.settled_total(expected)?;
+        if (total - expected).abs() > ROUNDING {
             warnings.push(format!(
                 "the list prices add up to TWD {} (computed), the page shows TWD {}",
                 locale(expected),
                 locale(total)
             ));
         }
-
-        // The page must show what was chosen, or the total is for something else.
-        let chosen = self.eval(&format!("all({}).map(flat).join(' | ')", js_str(self.site.chosen)))?;
-        let mut wanted: Vec<String> = [&out, &back].iter().flat_map(|r| times(&r.text)).collect();
-        wanted.extend(hotel_name);
-        if let Some(gone) = wanted.iter().find(|w| !has_name(&chosen, w)) {
-            return Err(format!("the page does not show the chosen {gone}, so its total was not used"));
+        let notices = self.eval("'notice '+[...new Set(window.__fitNotices)].join(' / ')")?;
+        if let Some(n) = notices.lines().find_map(|l| l.strip_prefix("notice ")).filter(|n| !n.trim().is_empty()) {
+            println!("    notice   {}", n.trim());
         }
         let id = self.browser.capture(self.site.source_id)?;
         println!("    text     ./bin/travel ota show-capture {id}");
@@ -371,8 +441,8 @@ impl Driver<'_> {
         }
         Ok(Choice {
             total,
-            out: flight_line(&out.text),
-            back: flight_line(&back.text),
+            out: flight_line(&out),
+            back: flight_line(&back),
             hotel,
             room,
             warnings,
@@ -394,6 +464,64 @@ impl Driver<'_> {
         })
     }
 
+    /// Lion: the cheapest direct outbound + return pair with the wanted words on each leg.
+    fn pick_pair(&mut self, before: i64, want: &Want) -> Result<Row, String> {
+        self.press("button", "更換航班", 0)?;
+        let idle = "all('.products-container .single-product').length>0&&vm.ShowLoading()===false";
+        self.wait_for(idle, "the flight list")?;
+        // 直飛(含中停) also keeps flights with a stop but no change of plane.
+        let clicked = self.eval(
+            "(()=>{const c=document.querySelector('input[name=Trans][value=\"0\"]');if(!c)return 'none';\
+             if(!c.checked)c.click();return 'direct only'})()",
+        )?;
+        if !clicked.contains("direct only") {
+            return Err("no direct flights".to_string());
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        self.wait_for(idle, "the direct flights")?;
+        // The row index carries its page: page * 100 + position. Five digits would come back
+        // masked by gwebcdb, and the row with them.
+        let out = self.eval(&format!(
+            "(async()=>{{const rows=()=>all({sel});const out=[];{TURN_PAGE}\
+             const last=vm.pager().PageCount;for(let p=1;p<=last;p++){{if(!await turn(p))return 'stuck on page '+p;\
+             rows().forEach((e,i)=>out.push('row\\t'+(p*100+i)+'\\t'+rowText(e)))}}\
+             if(out.length!==vm.pager().TotalItemCount)return 'read '+out.length+' of '+vm.pager().TotalItemCount;\
+             return 'count '+out.length+'\\n'+out.join('\\n')}})()",
+            sel = js_str(self.site.flight_rows),
+        ))?;
+        let (all, odd): (Vec<Row>, Vec<Row>) =
+            parse_rows(&out).into_iter().partition(|r| legs(&r.text).is_some());
+        let count = out.lines().find_map(|l| l.strip_prefix("count ")?.trim().parse::<usize>().ok());
+        if count != Some(all.len() + odd.len()) || all.is_empty() {
+            let said = out.lines().last().unwrap_or("");
+            return Err(format!("the flight list was not read whole ({} rows): {}", all.len() + odd.len(), shown(said)));
+        }
+        let fits = |r: &&Row| {
+            legs(&r.text).is_some_and(|(o, b)| has_words(&o, &want.out) && has_words(&b, &want.back))
+        };
+        let picked = cheapest(all.iter().filter(fits)).cloned();
+        let label = format!("flight pairs out + back, direct ({} landing the next day left out)", odd.len());
+        self.print_rows(&label, &all, before, self.site.flight_basis, picked.as_ref());
+        let picked = picked.ok_or_else(|| {
+            format!("no direct pair out \"{}\" back \"{}\" among {}", want.out, want.back, all.len())
+        })?;
+        let out = self.eval(&format!(
+            "(async()=>{{const rows=()=>all({sel});{TURN_PAGE}\
+             if(!await turn({page}))return 'page not reached';const e=rows()[{at}];\
+             if(!e||rowText(e)!=={text})return 'changed';\
+             const b=[...e.querySelectorAll('*')].filter(x=>vis(x)&&flat(x)==='選擇').pop();\
+             if(!b)return 'no button';setTimeout(()=>b.click(),100);return 'clicked'}})()",
+            sel = js_str(self.site.flight_rows),
+            page = picked.index / 100,
+            at = picked.index % 100,
+            text = js_str(&picked.text),
+        ))?;
+        if !out.contains("clicked") {
+            return Err(format!("the flights could not be chosen ({}): {}", out.trim(), shown(&picked.text)));
+        }
+        Ok(picked)
+    }
+
     /// From a hotel row to the list of its rooms.
     fn open_rooms(&mut self, row: &Row) -> Result<(), String> {
         self.click_row(row)?;
@@ -404,6 +532,12 @@ impl Driver<'_> {
                 self.back_to_main()?;
                 self.press("button", "更改房型", 0)?;
             }
+        } else if self.site.source_id == LION {
+            self.wait_for("all('.single-hotel .single-room').length>0", "the rooms")?;
+            // Only the first two rates are open; a hotel with no more has no such button.
+            let more = "all('.single-hotel *').filter(e=>flat(e)==='展開更多').pop()";
+            self.eval(&format!("(()=>{{const b={more};if(b)b.click();return 'open'}})()"))?;
+            std::thread::sleep(Duration::from_secs(2));
         }
         Ok(())
     }
@@ -416,16 +550,24 @@ impl Driver<'_> {
             self.press("a.btn-cta:not(.btn-disabled)", "確定更換", 0)?;
             return self.wait_for("all('.wrap-item-hotel .item').length>0", "the hotel list");
         }
-        self.wait_for("location.pathname.startsWith('/product/')", "the product page")
+        let main = if self.site.source_id == LION { "/detail/" } else { "/product/" };
+        self.wait_for(&format!("location.pathname.startsWith('{main}')"), "the product page")
     }
 
     fn total(&mut self) -> Result<i64, String> {
-        self.wait_for(&format!("!!({})", self.site.total_js), "the total")?;
-        let out = self.eval(&format!("'total '+({})", self.site.total_js))?;
-        out.lines()
-            .find_map(|l| l.trim().strip_prefix("total "))
-            .and_then(|n| n.replace(',', "").parse().ok())
-            .ok_or_else(|| format!("the total could not be read: {}", out.trim()))
+        // Lion takes the total away again for a moment while it reprices.
+        for _ in 0..5 {
+            self.wait_for(&format!("!!({})", self.site.total_js), "the total")?;
+            let out = self.eval(&format!("'total '+({})", self.site.total_js))?;
+            let total = out
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("total "))
+                .and_then(|n| n.replace(',', "").parse().ok());
+            if let Some(total) = total {
+                return Ok(total);
+            }
+        }
+        Err("the total could not be read".to_string())
     }
 
     /// The page's total once it equals `expected`, or whatever it still shows after a while.
@@ -433,7 +575,7 @@ impl Driver<'_> {
         let started = Instant::now();
         loop {
             let total = self.total()?;
-            if (total - expected).abs() <= self.adults || started.elapsed().as_secs() >= TOTAL_SECS {
+            if (total - expected).abs() <= ROUNDING || started.elapsed().as_secs() >= TOTAL_SECS {
                 return Ok(total);
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -485,7 +627,7 @@ impl Driver<'_> {
             "(()=>{{const e=(window.__fitRows||[])[{i}];\
              if(!e||!e.isConnected||rowText(e)!==window.__fitTexts[{i}])return 'changed';\
              const find=t=>[...e.querySelectorAll('*')].filter(x=>vis(x)&&flat(x)===t).pop();\
-             const b=find('更換房型')||find('選擇')||find('不換飯店')||find('不換房型');\
+             const b=find('更換房型')||find('查看此飯店房型')||find('選擇')||find('不換飯店')||find('不換房型');\
              if(!b)return 'no button';b.click();return 'clicked'}})()",
             i = row.index
         ))?;
@@ -532,10 +674,10 @@ impl Driver<'_> {
     /// Evaluate one expression with the helpers every step uses.
     fn eval(&mut self, expression: &str) -> Result<String, String> {
         self.browser.eval(&format!(
-            "(()=>{{const vis=e=>!!e.offsetParent;\
+            "(()=>{{{NO_DIALOGS}const vis=e=>!!e.offsetParent;\
              const flat=e=>e.innerText.replace(/\\s*\\n\\s*/g,' | ').replace(/\\s+/g,' ').trim();\
              const all=s=>[...document.querySelectorAll(s)].filter(vis);const rowText=flat;\
-             const body=document.body.innerText.replace(/\\s+/g,'');return {expression}}})()"
+             const body=(document.body?document.body.innerText:'').replace(/\\s+/g,'');return {expression}}})()"
         ))
     }
 
@@ -693,6 +835,19 @@ fn times(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// A Lion flight row as two legs, each with the airline the row names:
+/// `08:20 | .. | 11:55 | .. | 18:10 | .. | 20:25 | .. | 長榮航空 | +$7,052 | ..`
+fn legs(text: &str) -> Option<(String, String)> {
+    let fields: Vec<&str> = text.split('|').map(str::trim).collect();
+    let at: Vec<usize> = (0..fields.len()).filter(|i| times(fields[*i]).len() == 1).collect();
+    let [_, _, back, landing] = at.as_slice() else { return None };
+    // After the last airport and its code; 全日空 has no 航空 in its name.
+    let end = landing + 3;
+    let airline = fields.get(end)?;
+    let leg = |part: &[&str]| format!("{airline} | {}", part.join(" | "));
+    Some((leg(&fields[..*back]), leg(&fields[*back..end])))
+}
+
 /// `長榮航空 08:20-11:55 TPE-KIX`
 fn flight_line(text: &str) -> String {
     let fields: Vec<&str> = text.split('|').map(str::trim).collect();
@@ -731,6 +886,20 @@ mod tests {
         assert_eq!(flight_line(STAR_OUT), "長榮航空 08:20-11:55 TPE-KIX");
         assert!(has_field(STAR_OUT, "直飛") && !has_field("轉機1次 | 直飛巴士", "直飛"));
         assert!(has_words(SETTOUR_OUT, "長榮 08:20") && !has_words(SETTOUR_OUT, "長榮 13:30"));
+    }
+
+    #[test]
+    fn a_lion_row_is_an_outbound_with_its_return() {
+        let row = "08:20 | 桃園機場 | TPE | 2h35m | 11:55 | 大阪關西機場 | KIX | 18:10 | 大阪關西機場 | KIX | 3h15m | 20:25 | 桃園機場 | TPE | 長榮航空 | +$7,052 | 每位差價(含稅) | 航班資訊 | 選擇";
+        let (out, back) = legs(row).unwrap();
+        assert_eq!(flight_line(&out), "長榮航空 08:20-11:55 TPE-KIX");
+        assert_eq!(flight_line(&back), "長榮航空 18:10-20:25 KIX-TPE");
+        assert!(has_words(&out, "長榮 08:20") && !has_words(&out, "18:10"));
+        assert!(has_words(&back, "長榮 18:10") && !has_words(&back, "08:20"));
+        assert_eq!(amount(row), Some(7052));
+        assert_eq!(legs("Smart雙人房 | +$448 | 選擇"), None);
+        // Read on the real page 2026-12-29: 56,278 + 3,024 was shown as 59,298.
+        assert!((Basis::PartyDiff.total(3024, 56278, 2) - 59298).abs() <= ROUNDING);
     }
 
     #[test]
@@ -780,7 +949,7 @@ mod tests {
     #[test]
     fn no_order_button_is_ever_named() {
         for text in BUTTONS {
-            assert!(!text.contains("結帳") && !text.contains("訂購"), "{text}");
+            assert!(!["結帳", "訂購", "預訂", "付款"].iter().any(|w| text.contains(w)), "{text}");
         }
     }
 }

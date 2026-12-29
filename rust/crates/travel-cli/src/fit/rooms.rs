@@ -20,13 +20,14 @@ static ZH_BED: LazyLock<Regex> =
 static EN_BED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d+)\s+([A-Z -]*?)\s*BEDS?\b").expect("bed regex"));
 
-/// `one-large`, `two-single` or `other` for each bed setup the row names.
+/// `one-king`, `one-large` (any other large bed), `two-single` or `other` for each bed setup the row names.
 fn beds(upper: &str) -> BTreeSet<&'static str> {
     let mut found: BTreeSet<&'static str> = ZH_BED
         .captures_iter(upper)
         .chain(EN_BED.captures_iter(upper))
         .filter_map(|c| bed_kind(&c[2]).map(|kind| (c[1].to_string(), kind)))
         .map(|(count, kind)| match (count.as_str(), kind) {
+            ("1", "king") => "one-king",
             ("1", "large") => "one-large",
             ("2", "single") => "two-single",
             _ => "other",
@@ -36,15 +37,18 @@ fn beds(upper: &str) -> BTreeSet<&'static str> {
         // Room names without a bed count: "DOUBLE STANDARD", "TWIN COMFORT", "標準雙床房".
         for word in upper.split(|c: char| c.is_ascii_punctuation() || c.is_whitespace()) {
             match word {
-                "DOUBLE" | "QUEEN" | "KING" => found.insert("one-large"),
+                "KING" => found.insert("one-king"),
+                "DOUBLE" | "QUEEN" => found.insert("one-large"),
                 "TWIN" => found.insert("two-single"),
                 "SEMIDOUBLE" | "SEMI" | "SINGLE" | "TRIPLE" | "QUADRUPLE" => found.insert("other"),
                 w if w.contains("雙床") => found.insert("two-single"),
+                w if w.contains("特大") => found.insert("one-king"),
                 w if w.contains("大床") => found.insert("one-large"),
                 _ => false,
             };
         }
-        if upper.contains("SEMI") {
+        // "DOUBLE KING SIZE BED" is one king bed.
+        if upper.contains("SEMI") || found.contains("one-king") {
             found.remove("one-large");
         }
     }
@@ -57,7 +61,9 @@ fn bed_kind(name: &str) -> Option<&'static str> {
         Some("small double")
     } else if has(&["單人", "SINGLE", "TWIN"]) {
         Some("single")
-    } else if has(&["雙人", "大床", "DOUBLE", "QUEEN", "KING"]) {
+    } else if has(&["特大", "KING"]) {
+        Some("king")
+    } else if has(&["雙人", "大床", "DOUBLE", "QUEEN"]) {
         Some("large")
     } else {
         None
@@ -76,9 +82,9 @@ fn smoking(upper: &str) -> Option<&'static str> {
 }
 
 fn breakfast(upper: &str) -> Option<&'static str> {
-    if upper.contains("不含餐") || upper.contains("不含早餐") {
+    if upper.contains("不含餐") || upper.contains("不含早餐") || upper.contains("無早餐") {
         Some("none")
-    } else if upper.contains("含早餐") || upper.contains("自助早餐") {
+    } else if upper.contains("含早餐") || upper.contains("自助早餐") || upper.contains("客早餐") {
         Some("included")
     } else {
         None
@@ -88,8 +94,11 @@ fn breakfast(upper: &str) -> Option<&'static str> {
 pub fn judge(want: &Conditions, row: &str) -> Fit {
     let upper = row.to_uppercase();
     let beds = beds(&upper);
-    let bed = match beds.len() {
-        1 => beds.first().copied(),
+    // A king bed is a large bed too.
+    let fits = |b: &str| b == want.bed || (want.bed == "one-large" && b == "one-king");
+    let bed = match beds.iter().filter(|b| fits(b)).count() {
+        0 => beds.first().copied(),
+        n if n == beds.len() => Some(want.bed.as_str()),
         // "one double or two singles" is not a promise of either.
         _ => None,
     };
@@ -153,6 +162,32 @@ mod tests {
         ] {
             assert_eq!(judge(&c, row), fit, "{row}");
         }
+    }
+
+    #[test]
+    fn a_king_bed_can_be_asked_for_and_still_counts_as_one_large_bed() {
+        let king = want("one-king", "non-smoking", "none");
+        for (row, fit) in [
+            ("雙人房, 1 張特大雙人床 | 1 張特大雙人床 | 非吸煙客房 | 不含餐食", Fit::Yes),
+            ("雙人房 (Smart) | 1 張標準雙人床 | 非吸煙客房 | 不含餐食", Fit::No),
+            ("DOUBLE KING SIZE BED | 不含早餐", Fit::Unstated(vec!["smoking"])),
+            ("DOUBLE NON SMOKING | 不含早餐", Fit::No),
+            ("1 King Bed, Nonsmoking | 不含早餐", Fit::Yes),
+            // Lion (read 2026-12-29)
+            ("雙人房, 1 張特大雙人床 | 需求1 張特大雙人床 禁菸房 | 專案說明(2027/01/22前免費取消) | 無早餐", Fit::Yes),
+            ("客房(加寬特大床) | 需求1張特大床 | 專案說明 (不可取消及更改) | 無早餐", Fit::Unstated(vec!["smoking"])),
+            ("雙人房, 1 張特大雙人床 | 需求1 張特大雙人床 禁菸房 | 2客早餐", Fit::No),
+            ("Smart雙人房 - 禁菸 | 需求1張雙人床 禁菸房 | 無早餐", Fit::No),
+            ("舒適雙床房－禁菸 | 需求2張小型雙人床 禁菸房 | 無早餐", Fit::No),
+        ] {
+            assert_eq!(judge(&king, row), fit, "{row}");
+        }
+        let large = want("one-large", "any", "any");
+        assert_eq!(judge(&large, "DOUBLE KING SIZE BED"), Fit::Yes);
+        assert_eq!(judge(&large, "客房(加寬特大床) | 需求1張特大床"), Fit::Yes);
+        assert_eq!(judge(&large, "1 張雙人床或 1 張特大雙人床"), Fit::Yes);
+        let either = "1 張雙人床或 1 張特大雙人床 | 禁菸房 | 無早餐";
+        assert_eq!(judge(&king, either), Fit::Unstated(vec!["bed"]));
     }
 
     #[test]

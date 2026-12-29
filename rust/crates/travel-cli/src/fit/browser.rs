@@ -38,6 +38,13 @@ pub struct Browser {
     turso: (String, String),
 }
 
+/// Answers a page's own `alert`/`confirm` before it opens: an open one stops the page, and
+/// every command that talks to it (Lion warns about an overnight flight 3 s into loading).
+/// `confirm` is declined. Runs with every script, because each page load brings them back.
+pub const NO_DIALOGS: &str = "window.__fitNotices=window.__fitNotices||[];\
+    window.alert=m=>{window.__fitNotices.push(String(m))};\
+    window.confirm=m=>{window.__fitNotices.push(String(m));return false};";
+
 /// Page state marker: set on a page once it is done with, gone when the next one loads.
 const MARK_DONE: &str = "(()=>{window.__travelFitDone=1;return 'marked'})()";
 
@@ -87,6 +94,8 @@ impl Browser {
             Err(e) => Some(e.text),
         };
         self.opened = true;
+        // At once, before the page gets to open one; the probe repeats it if this is too early.
+        let _ = self.command("gwebcdb-bridge", &["eval", &format!("(()=>{{{NO_DIALOGS}return 'quiet'}})()")]);
 
         let probe = ready_probe(ready_text);
         let mut last = (Probe::Waiting, 0);
@@ -269,7 +278,7 @@ fn ready_probe(ready_text: &str) -> String {
     let wanted: String = ready_text.chars().filter(|c| !c.is_whitespace()).collect();
     let paths: Vec<&str> = MAINTENANCE_PAGES.iter().map(|(p, _)| *p).collect();
     format!(
-        "(()=>{{const live=document.body&&!window.__travelFitDone&&location.protocol!=='chrome-error:';\
+        "(()=>{{{NO_DIALOGS}const live=document.body&&!window.__travelFitDone&&location.protocol!=='chrome-error:';\
          const t=(live?document.body.innerText:'').replace(/\\s+/g,'');const n=' '+Math.min(t.length,999);\
          const m=live?{}.findIndex(p=>location.pathname.includes(p)):-1;if(m>=0)return 'maintenance '+m;\
          if(!t.includes({}))return 'waiting'+n;\
@@ -304,6 +313,12 @@ mod tests {
     fn the_probe_ignores_whitespace_and_escapes_the_ready_text() {
         assert!(ready_probe("每人 含稅$").contains("t.includes('每人含稅$')"));
         assert!(ready_probe("it's").contains(r"t.includes('it\'s')"));
+    }
+
+    #[test]
+    fn every_probe_silences_the_page_dialogs() {
+        assert!(ready_probe("總價").starts_with("(()=>{window.__fitNotices="));
+        assert!(!NO_DIALOGS.contains('\n') && NO_DIALOGS.ends_with(';'));
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub struct Condition {
 
 pub const ADULTS: &Condition = &Condition { flag: "--pax", key: "fit_adults", values: &[] };
 pub const BED: &Condition =
-    &Condition { flag: "--bed", key: "fit_bed", values: &["one-large", "two-single", "any"] };
+    &Condition { flag: "--bed", key: "fit_bed", values: &["one-large", "one-king", "two-single", "any"] };
 pub const SMOKING: &Condition =
     &Condition { flag: "--smoking", key: "fit_smoking", values: &["non-smoking", "any"] };
 pub const BREAKFAST: &Condition =
@@ -101,6 +101,7 @@ impl Conditions {
             "" => format!("{what} not set"),
             "any" => format!("any {what}"),
             "one-large" => "one large bed".to_string(),
+            "one-king" => "one king bed".to_string(),
             "two-single" => "two single beds".to_string(),
             "none" => "no breakfast".to_string(),
             "included" => "breakfast included".to_string(),
@@ -205,7 +206,7 @@ mod tests {
 
     #[test]
     fn unknown_values_are_refused() {
-        assert!(BED.check("king").unwrap_err().contains("one-large"));
+        assert!(BED.check("double").unwrap_err().contains("one-large"));
         assert!(ADULTS.check("0").is_err() && ADULTS.check("2").is_ok());
     }
 }
