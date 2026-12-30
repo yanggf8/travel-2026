@@ -167,6 +167,7 @@ pub async fn run(args: &[String], plan_id: String) -> Result<(), String> {
         return Ok(());
     }
     let dest_override = parse_dest(args)?;
+    crate::db::preflight()?;
     let read = crate::db::connect_read().await?;
     let dest = crate::cascade::common::resolve_active_destination(
         &read,

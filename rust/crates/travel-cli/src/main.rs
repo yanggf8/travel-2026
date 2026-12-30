@@ -80,6 +80,7 @@ mod scaffold_itinerary; // batch 2
 mod populate_itinerary; // batch 2
 mod swap_days;          // batch 2
 mod day_variant;        // add/remove/label day variants
+mod leftovers;
 mod map_objects;        // shared R2 map purge
 mod mark_booked;        // batch 3
 mod sync_bookings;      // batch 3
@@ -475,6 +476,13 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             let plan_id = plan_resolver::resolve_plan_id(rest).await?;
             set_hotel::run(rest, plan_id).await?;
             Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "find-text" => {
+            if wants_help(rest, leftovers::USAGE) {
+                return Ok(());
+            }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            leftovers::run(rest, plan_id).await
         }
         [cmd, rest @ ..] if cmd == "set-plan-name" => {
             if wants_help(
@@ -1292,6 +1300,7 @@ COMPARE / UTIL\n\
   normalize flights --text '<...>' --url '<...>' | leave calc <start> <end> [country]\n\
   fetch-weather [--dest slug] | share-token | mark-plan-deleted <plan>\n\
   copy-plan <src_plan> <dst_plan> [--dry-run]  atomic copy of a plan to a new id (rename = copy + mark-plan-deleted)\n\
+  find-text \"<word>\"...  List every place in the plan's text that contains a word (read-only)\n\
   set-plan-name <name> [--dest <slug>] | set-active-destination <slug>\n\
   set-fit-note [--source <id>] --zh \"<text>\" [--en \"<text>\"] [--room-zh \"<size>\"] [--recommend] [--clear]  FIT comparison note (audited)\n\
 \n\

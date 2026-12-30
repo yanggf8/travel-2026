@@ -198,6 +198,7 @@ pub(crate) struct PlannedKey {
 pub async fn run(args: &[String]) -> Result<(), String> {
     let args = parse_args(args)?;
     let _ = AT_OVERRIDE.set(args.at.clone());
+    crate::db::preflight()?;
     let plan_arg = args.plan;
     // Write tier: the run mints (and deletes) its own verify token per plan.
     let conn = crate::db::connect_write()

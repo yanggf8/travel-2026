@@ -103,6 +103,54 @@ pub(crate) async fn connect_write() -> Result<libsql::Connection, String> {
         .map_err(|err| format!("failed to open Turso connection: {err}"))
 }
 
+/// The login needs a person: they open the link and paste the result into that terminal.
+pub(crate) const LOGIN_HINT: &str =
+    "log in again in your own terminal with `turso auth login --headless` (`turso auth login` opens a browser instead)";
+
+/// A command that runs for minutes should not start on a token about to run out.
+const PREFLIGHT_SECONDS: u64 = 60 * 60;
+
+fn seconds_left(expires_at_unix: Option<u64>, now: u64) -> Option<u64> {
+    expires_at_unix.map(|at| at.saturating_sub(now))
+}
+
+fn now_unix() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+/// Call first in every long command: fails before any work when the login is gone, and renews a
+/// token that would run out on the way. A token from the environment has no known end; it is used
+/// as it is.
+pub(crate) fn preflight() -> Result<(), String> {
+    for tier in [TokenTier::Read, TokenTier::Write] {
+        let credential = resolve_travel_token(tier)?;
+        let Some(left) = seconds_left(credential.expires_at_unix, now_unix()) else { continue };
+        if left >= PREFLIGHT_SECONDS {
+            continue;
+        }
+        let bin = turso_bin();
+        if let Err(e) = turso_util::credentials::refresh(&travel_registry_config(), tier, None, Some(&bin)) {
+            eprintln!(
+                "⚠ the {} token runs out in {} minutes and cannot be renewed ({}); {LOGIN_HINT}",
+                tier.as_str(),
+                left / 60,
+                e.message()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Hours left on a tier's token; `None` when it comes from the environment or never expires.
+pub(crate) fn token_hours_left(tier: TokenTier) -> Result<Option<u64>, String> {
+    let credential = resolve_travel_token(tier)?;
+    Ok(seconds_left(credential.expires_at_unix, now_unix()).map(|s| s / 3600))
+}
+
+pub(crate) fn check_login() -> Result<(), String> {
+    turso_util::credentials::check_login(&turso_bin()).map_err(|e| e.message().to_string())
+}
+
 fn normalize_country(country_or_market: &str) -> String {
     match country_or_market.to_ascii_lowercase().as_str() {
         "tw" => "taiwan".to_string(),
@@ -133,14 +181,14 @@ fn resolve_travel_token(tier: TokenTier) -> Result<turso_util::CachedCredential,
             mint_cfg.token_envs.allow_generic_fallback = false;
             resolve_token(&mint_cfg, tier, opts()).map_err(|mint_err| {
                 format!(
-                    "{}; run `turso auth login` or set TRAVEL_TURSO_{}_TOKEN plus TRAVEL_TURSO_URL",
+                    "{}; {LOGIN_HINT}, or set TRAVEL_TURSO_{}_TOKEN plus TRAVEL_TURSO_URL",
                     mint_err.formatted("travel"),
                     tier.as_str().to_ascii_uppercase()
                 )
             })
         }
         Err(err) => Err(format!(
-            "{}; run `turso auth login` or set TRAVEL_TURSO_{}_TOKEN plus TRAVEL_TURSO_URL",
+            "{}; {LOGIN_HINT}, or set TRAVEL_TURSO_{}_TOKEN plus TRAVEL_TURSO_URL",
             err.formatted("travel"),
             tier.as_str().to_ascii_uppercase()
         )),

@@ -266,7 +266,7 @@ pub async fn run_title(
             if previous_title.is_empty() {
                 "undefined".to_string()
             } else {
-                previous_title
+                previous_title.clone()
             },
         ),
         ("to_title", parsed.new_title.clone()),
@@ -302,6 +302,9 @@ pub async fn run_title(
             "note: cleared poi_id (was '{old_poi}') because the title changed — the POI link is no longer verified. If this is the same place, re-link with: {}",
             relink_hint(parsed.day, &parsed.session, &old_poi, &parsed.new_title, &plan_id, &destination)
         );
+    }
+    if title_changed {
+        crate::leftovers::report(&conn, &plan_id, &destination, &previous_title, &parsed.new_title).await;
     }
     Ok(())
 }
@@ -1571,6 +1574,9 @@ pub async fn run_update(args: &[String], plan_id: String) -> Result<(), String> 
                     relink_hint(day, &session, &old_poi, &new_title, &plan_id, &destination)
                 );
             }
+            if new_title != old_title {
+                crate::leftovers::report(&conn, &plan_id, &destination, &old_title, &new_title).await;
+            }
         }
     }
     Ok(())
@@ -1640,6 +1646,7 @@ pub async fn run_delete(args: &[String], plan_id: String) -> Result<(), String> 
     .await?;
 
     println!("✅ Activity deleted");
+    crate::leftovers::report(&conn, &plan_id, &destination, &title, "").await;
     Ok(())
 }
 

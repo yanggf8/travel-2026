@@ -204,6 +204,11 @@ pub fn refresh(
         .ok_or_else(|| Error::environment("failed to refresh token cache"))
 }
 
+/// Ask the Turso CLI whether its login still works; new tokens cannot be minted without it.
+pub fn check_login(turso_bin: &str) -> Result<()> {
+    run_turso(turso_bin, &["auth", "whoami"]).map(|_| ())
+}
+
 pub fn cache_probe(cfg: &RegistryConfig, tier: TokenTier) -> CacheProbe {
     let db = db_name(cfg);
     let path = token_cache_path(cfg, &db, tier).unwrap_or_else(|_| PathBuf::from("<unavailable>"));

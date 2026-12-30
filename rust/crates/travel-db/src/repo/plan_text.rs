@@ -24,6 +24,8 @@ UNION ALL SELECT 'day ' || day_number || ' ' || session_type || ' meal', meal FR
 UNION ALL SELECT 'day ' || day_number || ' ' || session_type || ' activity', title FROM activities WHERE plan_id = ?1 AND destination = ?2 \
 UNION ALL SELECT 'day ' || day_number || ' ' || session_type || ' activity notes', notes FROM activities WHERE plan_id = ?1 AND destination = ?2 \
 UNION ALL SELECT 'day ' || day_number || ' route ' || sort_order, notes FROM day_route_segments WHERE plan_id = ?1 AND destination = ?2 \
+UNION ALL SELECT 'day ' || day_number || ' route ' || sort_order || ' from', from_place FROM day_route_segments WHERE plan_id = ?1 AND destination = ?2 \
+UNION ALL SELECT 'day ' || day_number || ' route ' || sort_order || ' to', to_place FROM day_route_segments WHERE plan_id = ?1 AND destination = ?2 \
 UNION ALL SELECT 'FIT note ' || COALESCE(NULLIF(source_id, ''), '(comparison)') || ' zh', body_zh FROM plan_fit_notes WHERE plan_id = ?1 AND destination = ?2 \
 UNION ALL SELECT 'FIT note ' || COALESCE(NULLIF(source_id, ''), '(comparison)') || ' en', body_en FROM plan_fit_notes WHERE plan_id = ?1 AND destination = ?2 \
 UNION ALL SELECT 'hotel notes', notes FROM hotels WHERE plan_id = ?1 AND destination = ?2";

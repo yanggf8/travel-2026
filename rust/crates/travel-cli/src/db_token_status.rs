@@ -56,12 +56,25 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     let read_ok = probe("read", db::connect_read()).await;
     let write_ok = probe("write", db::connect_write()).await;
 
+    // 3) The tokens above outlive the login that mints them: a dead login shows up
+    //    hours later, in the middle of some other command. Say it now.
+    for tier in [turso_util::TokenTier::Read, turso_util::TokenTier::Write] {
+        if let Ok(Some(hours)) = db::token_hours_left(tier) {
+            println!("token {:<6}: about {hours} hour(s) left", tier.as_str());
+        }
+    }
+    match db::check_login() {
+        Ok(()) => println!("login       : ✅ new tokens can be minted"),
+        Err(e) => println!("login       : ⚠ {e}; {}", db::LOGIN_HINT),
+    }
+
     println!();
     if read_ok && write_ok {
         println!("✅ both tiers OK — Turso is reachable.");
         Ok(())
     } else {
-        println!("❌ at least one tier failed. If `.env` has a static token, export it:");
+        println!("❌ at least one tier failed: {}.", db::LOGIN_HINT);
+        println!("   If `.env` has a static token, export it:");
         println!("   export TRAVEL_TURSO_URL=$(grep '^TURSO_URL=' .env | cut -d= -f2-)");
         println!("   export TRAVEL_TURSO_READ_TOKEN=$(grep '^TURSO_TOKEN=' .env | cut -d= -f2-)");
         println!("   export TRAVEL_TURSO_WRITE_TOKEN=$(grep '^TURSO_TOKEN=' .env | cut -d= -f2-)");

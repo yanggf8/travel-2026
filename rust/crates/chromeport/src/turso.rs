@@ -160,14 +160,14 @@ fn resolve_travel_token(tier: TokenTier) -> Result<turso_util::CachedCredential,
             mint_cfg.token_envs.allow_generic_fallback = false;
             resolve_token(&mint_cfg, tier, opts()).map_err(|mint_err| {
                 format!(
-                    "{}; run `turso auth login` or set TRAVEL_TURSO_{}_TOKEN plus TRAVEL_TURSO_URL",
+                    "{}; run `turso auth login --headless` (or `turso auth login`) or set TRAVEL_TURSO_{}_TOKEN plus TRAVEL_TURSO_URL",
                     mint_err.formatted("chromeport"),
                     tier.as_str().to_ascii_uppercase()
                 )
             })
         }
         Err(err) => Err(format!(
-            "{}; run `turso auth login` or set TRAVEL_TURSO_{}_TOKEN plus TRAVEL_TURSO_URL",
+            "{}; run `turso auth login --headless` (or `turso auth login`) or set TRAVEL_TURSO_{}_TOKEN plus TRAVEL_TURSO_URL",
             err.formatted("chromeport"),
             tier.as_str().to_ascii_uppercase()
         )),

@@ -62,11 +62,21 @@ pub async fn dispatch(args: &[String]) -> Result<(), String> {
         "sources" => sources::run_list(rest).await,
         "set-conditions" => conditions::run_set(rest).await,
         "conditions" => conditions::run_show(rest).await,
-        "options" => options::run(rest).await,
-        "read" => read::run(rest).await,
-        "save" => save::run(rest).await,
+        "options" => {
+            crate::db::preflight()?;
+            options::run(rest).await
+        }
+        "read" => {
+            crate::db::preflight()?;
+            read::run(rest).await
+        }
+        "save" => {
+            crate::db::preflight()?;
+            save::run(rest).await
+        }
         "compare" => compare::run(rest).await,
         "book" => {
+            crate::db::preflight()?;
             let plan_id = crate::plan_resolver::resolve_plan_id(rest).await?;
             book::run(rest, plan_id).await
         }
@@ -93,7 +103,7 @@ fn check_args(
 }
 
 /// The value after `flag`; an error when the flag is there without one.
-fn opt(args: &[String], flag: &str) -> Result<Option<String>, String> {
+pub(crate) fn opt(args: &[String], flag: &str) -> Result<Option<String>, String> {
     let Some(i) = args.iter().position(|a| a == flag) else {
         return Ok(None);
     };

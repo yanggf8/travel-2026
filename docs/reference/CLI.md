@@ -141,7 +141,9 @@ See `src/skills/scrape-ota/SKILL.md` and `docs/plans/2026-06-24-ota-migration-ch
 # (the old `db:import:turso` raw-offers loader is retired — the gwebcdb capture + agent
 #  `ota write-offers` path writes offers directly to Turso. See Scraping.)
 ./bin/travel db status                           # show DB state
-./bin/travel db token-status                      # diagnose Turso creds: which TRAVEL_TURSO_* env vars are set (values never printed) + live read/write probe; prints the export fix + exits 1 on failure
+./bin/travel db token-status                      # diagnose Turso creds: which TRAVEL_TURSO_* env vars are set (values never printed) + live read/write probe, hours left on each token, and whether the login can still mint new ones; prints the export fix + exits 1 on failure
+#    snapshot-maps, verify-site and fit options/read/save/book check both tokens before any work: an expired login stops them at once, a token with under an hour left is renewed.
+#    Log in again in your own terminal: `turso auth login --headless` (no browser needed on this machine).
 ./bin/travel db migrate                          # create/upgrade tables (idempotent)
 ./bin/travel db seed plans                       # one-time plan seed
 ./bin/travel db seed destination-refs            # re-seed reference data; a value the seed leaves empty (POI coordinates + their source, hours, address, booking link, transit stations) keeps what is already in Turso
@@ -297,6 +299,8 @@ Only activities linked to a POI with lat/lon appear on the maps; non-place lines
 ```bash
 # Plan lifecycle
 ./bin/travel create-plan <plan_id> --dest <slug> --start <d> --end <d> --airport <IATA> [--region <name>] [--display-name <name>] [--origin <code>] [--nights N]    # create a fast-path plan (plans + metadata + date_anchors + the 6-process ladder) so set-flight/set-hotel/itinerary work. Dest must be registered (/new-destination). Dates-inclusive — no separate set-dates. plan_id is POSITIONAL (no --plan-id).
+./bin/travel find-text "<word>"... [--dest <slug>] [--plan-id <id> | --travel-date ...]    # list every place in the plan's text that contains a word (read-only)
+#    `delete-activity`, `set-activity-title` and `update-activity --title` run the same look-up for the old title's words and list what still names the replaced place; nothing is rewritten.
 ./bin/travel set-plan-name <name> [--dest <slug>] [--plan-id <id> | --travel-date ...]    # rename a plan's display label (plan_destinations.display_name); --dest disambiguates a multi-destination plan. Audited, no plan_events.
 ./bin/travel set-active-destination <slug> [--plan-id <id> | --travel-date ...]    # switch plan_metadata.active_destination to one of the plan's destinations (fail-loud if the slug isn't a destination of the plan). Audited.
 ./bin/travel set-fit-note [--source <id>] --zh "<text>" [--en "<text>"] [--room-zh "<size>"] [--room-en "<size>"] [--recommend | --clear-recommend] [--clear] [--dest <slug>] [--plan-id <id>]    # dashboard FIT comparison note. Omit --source (or `--source compare`) for the section paragraph; `--source <agency>` writes that agency's reason. `--room-zh` is the 面積 row on that card. `--recommend` is the single Recommended badge for the plan+destination (previous pick is cleared). `--clear` deletes that one note. Lowest-price and price-delta badges are computed on the page from the offers shown, not stored. Audited (plan_events + operation_runs + version).
