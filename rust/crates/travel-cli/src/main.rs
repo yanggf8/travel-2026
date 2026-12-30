@@ -119,7 +119,9 @@ mod set_active_destination; // set-active-destination (switch plan_metadata.acti
 mod db_cleanup_deleted; // db cleanup-deleted (batched hard-wipe of soft-deleted plans)
 mod mark_maps_snapshotted; // mark-maps-snapshotted (stamp dashboard map snapshot time)
 mod check_maps_fresh;   // check-maps-fresh (map-snapshot staleness lint)
-mod snapshot_maps;      // snapshot-maps (Turso → Rust PNG renderer → R2)
+mod snapshot_maps;
+mod snow;
+mod stale_dates;      // snapshot-maps (Turso → Rust PNG renderer → R2)
 mod verify_site;        // verify-site live dashboard checks and temporary verification fixtures
 mod verify_site_offline; // verify-site disposable-context offline checks
 mod verify_site_notes;  // verify-site temporary note fixtures and live anti-goal checks
@@ -1081,6 +1083,13 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [cmd, rest @ ..] if cmd == "query-tour-group-offers" => query_tour_group::run(rest).await,
 
         // batch 5: weather / prices / compare / chat
+        [cmd, rest @ ..] if cmd == "snow-forecast" => {
+            if wants_help(rest, snow::USAGE) {
+                return Ok(());
+            }
+            let plan_id = plan_resolver::resolve_plan_id(rest).await?;
+            snow::run(rest, plan_id).await
+        }
         [cmd, rest @ ..] if cmd == "fetch-weather" => {
             if wants_help(rest, "travel fetch-weather [--dest slug] [--all]\n  (fetch Open-Meteo forecast into the day rows)") { return Ok(()); }
             // Reject unknown flags before the resolver opens Turso (a typo'd
@@ -1298,7 +1307,7 @@ VALIDATE / CHECKS\n\
 COMPARE / UTIL\n\
   compare trips --trip '<k=v;...>' [--detailed] | compare dates | compare true-cost\n\
   normalize flights --text '<...>' --url '<...>' | leave calc <start> <end> [country]\n\
-  fetch-weather [--dest slug] | share-token | mark-plan-deleted <plan>\n\
+  fetch-weather [--dest slug] | snow-forecast --place \"<name>\" (which trip day is most likely white there) | share-token | mark-plan-deleted <plan>\n\
   copy-plan <src_plan> <dst_plan> [--dry-run]  atomic copy of a plan to a new id (rename = copy + mark-plan-deleted)\n\
   find-text \"<word>\"...  List every place in the plan's text that contains a word (read-only)\n\
   set-plan-name <name> [--dest <slug>] | set-active-destination <slug>\n\

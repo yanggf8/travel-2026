@@ -312,6 +312,11 @@ pub(crate) trait MapResolver {
     /// A stored via list for the leg between two resolved stops. Only a resolver that can
     /// fetch road geometry uses it (cache misses); the default ignores it.
     fn note_via(&mut self, _from: (f64, f64), _to: (f64, f64), _via: &[(f64, f64)]) {}
+    /// Point out a transit stop whose stored position is the middle of a park, ward or building
+    /// of the same name. Only a resolver that prints diagnostics does.
+    async fn hint_area_pin(&mut self, _day: i64, _label: &str, _at: (f64, f64)) -> Result<(), String> {
+        Ok(())
+    }
     /// Print snapshot-maps' stderr diagnostics (unresolved stops, implausible
     /// legs, excursion hints).
     fn diagnostics(&self) -> bool;
@@ -347,6 +352,8 @@ pub(crate) struct DbResolver<'a> {
     /// `chome_mispin`), keyed like `cache`. Loaded only when diagnostics print.
     chome_hits: HashMap<String, ((f64, f64), String)>,
     chome_warned: HashSet<String>,
+    /// Transit stops already asked about by `hint_area_pin`.
+    area_asked: HashSet<String>,
 }
 
 impl<'a> DbResolver<'a> {
@@ -364,6 +371,7 @@ impl<'a> DbResolver<'a> {
                 NetMode::CacheOnly => HashMap::new(),
             },
             chome_warned: HashSet::new(),
+            area_asked: HashSet::new(),
         })
     }
 
@@ -431,6 +439,20 @@ impl MapResolver for DbResolver<'_> {
                 via.to_vec(),
             );
         }
+    }
+
+    async fn hint_area_pin(&mut self, day: i64, label: &str, at: (f64, f64)) -> Result<(), String> {
+        if !self.diagnostics() || !self.area_asked.insert(label.trim().to_ascii_lowercase()) {
+            return Ok(());
+        }
+        let area = travel_db::repo::geocodes::area_name(self.read, label, at).await?;
+        if let Some(name) = area.filter(|n| !names_a_stop(n)) {
+            eprintln!(
+                "   ⚠ 建議：Day {day} 轉乘站「{label}」標在「{name}」這一整塊區域的中心，不是車站；\
+                 若指的是車站，請用 set-place-geocode 標上車站座標"
+            );
+        }
+        Ok(())
     }
 
     fn diagnostics(&self) -> bool {
@@ -799,8 +821,15 @@ pub(crate) async fn assemble_maps<R: MapResolver>(
                 }
                 let resolved =
                     resolve_segment_label(net, label, &src.dest_pois, &src.hotel_names).await?;
-                if let Some((lat, lon, _)) = resolved {
+                if let Some((lat, lon, kind)) = resolved {
                     resolved_ends[end] = Some((lat, lon));
+                    if seg.mode == "transit"
+                        && kind != Kind::Airport
+                        && match_poi(label, &src.dest_pois).is_none()
+                        && match_hotel(label, &src.hotel_names).is_none()
+                    {
+                        net.hint_area_pin(*day, label, (lat, lon)).await?;
+                    }
                 }
                 if resolved.is_none() && unresolved.insert(label.clone()) && net.diagnostics() {
                     // With exactly one hotel the bare word resolved to it; a miss
@@ -3275,6 +3304,11 @@ fn chome_mispin(label: &str, display_name: &str) -> bool {
         && !l.chars().any(|c| c.is_ascii_digit())
 }
 
+/// An OSM area that is itself a stop: a station building, an airport, a bus terminal.
+fn names_a_stop(name: &str) -> bool {
+    ["駅", "站", "空港", "機場", "ターミナル", "Station", "Airport"].iter().any(|w| name.contains(w))
+}
+
 /// The cached Nominatim rows `chome_mispin` flags. A `set-place-geocode` pin is
 /// provider 'manual', so fixing a stop silences its warning.
 async fn load_chome_hits(c: &Connection) -> Result<HashMap<String, ((f64, f64), String)>, String> {
@@ -5056,6 +5090,31 @@ mod tests {
         let m = load_chome_hits(&c).await.unwrap();
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!(m["kumamoto"].0, (33.868, 130.891));
+    }
+
+    #[tokio::test]
+    async fn a_station_label_on_a_park_or_ward_is_an_area_pin() {
+        let c = libsql::Builder::new_local(":memory:").build().await.unwrap().connect().unwrap();
+        c.execute_batch(
+            "CREATE TABLE route_place_geocodes (raw_place TEXT, lat REAL, lon REAL, display_name TEXT, osm_type TEXT, provider TEXT); \
+             INSERT INTO route_place_geocodes VALUES \
+               ('Ohori-koen', 33.586, 130.376, '大濠公園, 中央区, 福岡市', 'way', 'nominatim'), \
+               ('Hakata', 33.58, 130.44, '博多区, 福岡市', 'relation', 'nominatim'), \
+               ('Kyoto', 34.98, 135.75, '京都駅ビル, 下京区', 'way', 'nominatim'), \
+               ('Tenjin', 33.59, 130.39, '天神, 中央区', 'node', 'nominatim'), \
+               ('Gion', 33.59, 130.41, '祇園, 博多区', 'way', 'manual');",
+        )
+        .await
+        .unwrap();
+        let hinted = async |label: &str, at: (f64, f64)| {
+            travel_db::repo::geocodes::area_name(&c, label, at).await.unwrap().filter(|n| !names_a_stop(n))
+        };
+        assert_eq!(hinted("ohori-koen", (33.586, 130.376)).await.as_deref(), Some("大濠公園"));
+        assert_eq!(hinted("Hakata", (33.58, 130.44)).await.as_deref(), Some("博多区"));
+        assert_eq!(hinted("Hakata", (33.5900436, 130.4203556)).await, None, "another row's position");
+        assert_eq!(hinted("Kyoto", (34.98, 135.75)).await, None, "a station building is a stop");
+        assert_eq!(hinted("Tenjin", (33.59, 130.39)).await, None);
+        assert_eq!(hinted("Gion", (33.59, 130.41)).await, None, "a hand-set pin");
     }
 
     #[test]

@@ -393,7 +393,7 @@ fn assign_forecasts<'a>(days: &[(i64, String)], forecasts: &'a [Forecast]) -> Ve
 
 /// Load (day_number, date) ordered for a destination's TRIP days (variants excluded —
 /// a variant shares its main day's date and keeps no weather of its own).
-async fn load_days(
+pub(crate) async fn load_days(
     conn: &Connection,
     plan_id: &str,
     dest: &str,
@@ -425,7 +425,7 @@ const PROVIDER_ID: &str = "open_meteo";
 
 /// Look up coordinates + timezone from destination_config (fail loud — the TS
 /// service throws when coordinates are missing).
-async fn read_coords(conn: &Connection, dest: &str) -> Result<(f64, f64, String), String> {
+pub(crate) async fn read_coords(conn: &Connection, dest: &str) -> Result<(f64, f64, String), String> {
     let mut rows = conn
         .query(
             "SELECT lat, lon, timezone FROM destination_config WHERE slug = ?1",
@@ -524,6 +524,45 @@ fn open_meteo_failure_message(code: Option<i32>, http: Option<u16>, attempts: u3
     }
 }
 
+/// Hourly values only, for a caller with its own question (`snow-forecast`).
+pub(crate) fn hourly_url(
+    lat: f64,
+    lon: f64,
+    tz: &str,
+    params: &str,
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+) -> String {
+    format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&hourly={params}\
+         &timezone={}&start_date={from}&end_date={to}",
+        url_encode(tz)
+    )
+}
+
+/// One bounded, retried Open-Meteo request.
+pub(crate) async fn open_meteo_json(url: &str) -> Result<Value, String> {
+    let mut attempt = 0;
+    let body = loop {
+        attempt += 1;
+        let out = Command::new("curl")
+            .args(open_meteo_curl_args(url))
+            .output()
+            .map_err(|e| format!("Open-Meteo API request failed: {e}"))?;
+        let code = out.status.code();
+        let (http, body) = split_http_status(&out.stdout);
+        match classify_attempt(code, http, body) {
+            AttemptClass::Ok => break body.to_vec(),
+            AttemptClass::Retry if attempt < OPEN_METEO_MAX_ATTEMPTS => {
+                tokio::time::sleep(std::time::Duration::from_secs(OPEN_METEO_RETRY_DELAY_SECS)).await;
+            }
+            _ => return Err(open_meteo_failure_message(code, http, attempt)),
+        }
+    };
+    let body = String::from_utf8_lossy(&body);
+    serde_json::from_str(&body).map_err(|e| format!("Open-Meteo response parse failed: {e}"))
+}
+
 /// Live fetch from Open-Meteo via curl. Returns empty vec if the start date is
 /// beyond the 16-day forecast window (matching the TS service).
 async fn fetch_weather(
@@ -550,26 +589,7 @@ async fn fetch_weather(
 
     let url = open_meteo_url(lat, lon, &tz, start_date, end_date);
 
-    let mut attempt = 0;
-    let body = loop {
-        attempt += 1;
-        let out = Command::new("curl")
-            .args(open_meteo_curl_args(&url))
-            .output()
-            .map_err(|e| format!("Open-Meteo API request failed: {e}"))?;
-        let code = out.status.code();
-        let (http, body) = split_http_status(&out.stdout);
-        match classify_attempt(code, http, body) {
-            AttemptClass::Ok => break body.to_vec(),
-            AttemptClass::Retry if attempt < OPEN_METEO_MAX_ATTEMPTS => {
-                tokio::time::sleep(std::time::Duration::from_secs(OPEN_METEO_RETRY_DELAY_SECS)).await;
-            }
-            _ => return Err(open_meteo_failure_message(code, http, attempt)),
-        }
-    };
-    let body = String::from_utf8_lossy(&body);
-    let data: Value =
-        serde_json::from_str(&body).map_err(|e| format!("Open-Meteo response parse failed: {e}"))?;
+    let data = open_meteo_json(&url).await?;
     let (forecasts, messages) = parse_forecasts(&data)?;
     for message in messages { eprintln!("{message}"); }
     Ok(forecasts)

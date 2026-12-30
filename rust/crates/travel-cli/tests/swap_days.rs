@@ -170,3 +170,36 @@ fn swap_days_same_day_fails_loud() {
         "error must explain dayA/dayB must differ; got: {stderr}"
     );
 }
+
+// ── after the swap: closed places and text that still names the old date ───────
+#[test]
+fn swap_days_lists_closed_places_and_old_dates() {
+    let tag = nanos();
+    let plan_id = format!("test-swapchk-{tag}");
+    let dest = format!("swapchk_{tag}");
+    if !seed_two_days(&plan_id, &dest) {
+        return;
+    }
+    let _g = Guard::new({
+        let (plan_id, dest) = (plan_id.clone(), dest.clone());
+        move || teardown_plan(&plan_id, &dest)
+    });
+    // 2026-09-01 is a Tuesday, 2026-09-02 a Wednesday.
+    db_exec(&format!(
+        "INSERT INTO timesofday (plan_id, destination, day_number, session_type, focus_zh) \
+           VALUES ('{plan_id}', '{dest}', 1, 'noon', '本日週二有開；9/1 是平日；週一休'); \
+         INSERT INTO activities (id, plan_id, destination, day_number, session_type, sort_order, title, notes, \
+                                 booking_required, is_fixed_time, priority, source) \
+           VALUES ('swapchk-{tag}', '{plan_id}', '{dest}', 1, 'noon', 0, 'ZZ Museum {tag}', 'Closed: Wed', \
+                   0, 0, 'want', 'manual');"
+    ))
+    .expect("seed content");
+
+    let (ok, out, err) = run_cmd(&["swap-days", "1", "2", "--plan-id", &plan_id, "--dest", &dest]);
+    assert!(ok, "{out}{err}");
+    let report = &out[out.find("On the new dates").unwrap_or_else(|| panic!("no report: {out}{err}"))..];
+    assert!(report.contains("day 2 noon focus_zh: 9/1, 週二"), "{report}");
+    let closed = report.lines().find(|l| l.contains("CLOSED")).unwrap_or_else(|| panic!("{report}"));
+    assert!(closed.contains("ZZ Museum"), "{report}");
+    assert!(report.contains("nothing closed, no old date"), "day 1 is clean: {report}");
+}

@@ -154,6 +154,12 @@ pub async fn run(args: &[String], plan_id: String) -> Result<(), String> {
     println!("bookings re-synced ({n})");
 
     println!("✅ Days swapped successfully");
+    // The swap is saved; a failed look-up must not read as a failed swap.
+    if let Err(e) =
+        crate::check_hours::print_swapped(&conn, &plan_id, &destination, [parsed.day_a, parsed.day_b]).await
+    {
+        eprintln!("⚠ could not check the new dates: {e}; run travel check-hours --plan-id {plan_id}");
+    }
     Ok(())
 }
 

@@ -10,6 +10,13 @@ pub struct PlanText {
     pub text: String,
 }
 
+impl PlanText {
+    /// The day the text sits on; `None` for plan-wide text.
+    pub fn day(&self) -> Option<i64> {
+        self.place.strip_prefix("day ")?.split(' ').next()?.parse().ok()
+    }
+}
+
 const SQL: &str = "\
 SELECT 'plan name', display_name FROM plan_destinations WHERE plan_id = ?1 AND slug = ?2 \
 UNION ALL SELECT 'day ' || day_number || ' theme', theme FROM days WHERE plan_id = ?1 AND destination = ?2 \

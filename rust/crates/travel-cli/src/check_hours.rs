@@ -234,6 +234,44 @@ pub async fn print_summary(conn: &Connection, plan_id: &str, dest: &str) -> Resu
     Ok(())
 }
 
+/// After two days exchanged their content: what is closed on the new dates, and text that still
+/// names the old date, weekday or public holiday.
+pub async fn print_swapped(conn: &Connection, plan_id: &str, dest: &str, swapped: [i64; 2]) -> Result<(), String> {
+    let (days, calendar) = load_days(conn, plan_id, dest).await?;
+    let trip: Vec<chrono::NaiveDate> = days.iter().filter_map(|d| d.date.parse().ok()).collect();
+    let texts = travel_db::repo::plan_text::list(conn, plan_id, dest).await?;
+    let is_holiday = |d: &DayCheck| matches!(d.holiday, Holiday::Named(_));
+    let pair: Vec<&DayCheck> = days.iter().filter(|d| swapped.contains(&d.day_number)).collect();
+    let holiday_changed = matches!(pair[..], [a, b] if is_holiday(a) != is_holiday(b));
+
+    println!("\nOn the new dates ({calendar}):");
+    for day in &pair {
+        println!("  {}  {}", day.heading(), day.theme);
+        let mut found = 0;
+        for l in day.lines().iter().filter(|l| is_issue(l.3)) {
+            println!("  {}", line(l));
+            found += 1;
+        }
+        let Ok(date) = day.date.parse() else { continue };
+        for t in texts.iter().filter(|t| t.day() == Some(day.day_number)) {
+            let mut words = crate::stale_dates::find(&t.text, date, &trip);
+            if holiday_changed {
+                words.extend(["國定假日", "假日人"].iter().filter(|w| t.text.contains(**w)).map(|w| w.to_string()));
+            }
+            if !words.is_empty() {
+                println!("    text     {}: {}", t.place, words.join(", "));
+                found += 1;
+            }
+        }
+        if found == 0 {
+            println!("    nothing closed, no old date in the text");
+        }
+    }
+    println!("  Nothing was rewritten. Places without stored hours: travel check-hours --plan-id {plan_id}");
+    println!("  Then: snapshot-maps, verify-site");
+    Ok(())
+}
+
 // ── main entry ───────────────────────────────────────────────────────────────
 
 pub async fn run(args: &[String], plan_id: String) -> Result<(), String> {
